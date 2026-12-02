@@ -1,0 +1,7 @@
+build/
+eboot.bin
+pkg.gp4
+sce_sys/param.sfo
+/*.pkg
+host/test
+host/shots/

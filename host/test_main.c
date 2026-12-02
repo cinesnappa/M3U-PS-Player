@@ -1,0 +1,298 @@
+/* Desktop tests: unit checks plus a scripted walk through every screen with screenshots. */
+#define _GNU_SOURCE
+#include "../src/app.h"
+#include "../src/httpd.h"
+#include "../src/m3u.h"
+#include "../src/platform.h"
+#include "../src/util.h"
+#include "../src/yuv.h"
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+extern uint64_t host_time_ms;
+extern uint32_t host_buttons_now;
+extern const char *host_snapshot_path;
+extern const char *host_ime_text;
+extern const char *host_data_dir;
+extern const char *host_http_root;
+extern int host_player_state, host_player_has_frame;
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #c); fails++; } } while (0)
+
+static void frames(int n) {
+    for (int i = 0; i < n; i++) {
+        host_time_ms += 16;
+        app_frame();
+        usleep(500);
+    }
+}
+static void press(uint32_t b) {
+    host_buttons_now = b;
+    frames(1);
+    host_buttons_now = 0;
+    frames(1);
+}
+static void snap(const char *name) {
+    static char path[256];
+    snprintf(path, sizeof(path), "/home/claude/ps4iptv/host/shots/%s.png", name);
+    host_snapshot_path = path;
+    /* force a redraw by nudging a frame with no input */
+    frames(1);
+    if (host_snapshot_path) { /* nothing was drawn this frame: press a no-op button */
+        host_buttons_now = BTN_TOUCH; frames(1); host_buttons_now = 0; frames(1);
+    }
+    printf("  shot %s\n", name);
+}
+
+static void phone_send(int port, const char *link) {
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a = {0};
+    a.sin_family = AF_INET;
+    a.sin_port = htons((uint16_t)port);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(connect(s, (struct sockaddr *)&a, sizeof(a)) == 0);
+    Buf body = {0};
+    buf_append_str(&body, "link=");
+    for (const char *p = link; *p; p++) {
+        char t[4];
+        if ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') || *p == '.' || *p == '-') {
+            t[0] = *p; t[1] = 0;
+        } else snprintf(t, sizeof(t), "%%%02X", (unsigned char)*p);
+        buf_append_str(&body, t);
+    }
+    char hdr[256];
+    int hl = snprintf(hdr, sizeof(hdr),
+                      "POST /send HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-www-form-urlencoded\r\n"
+                      "Content-Length: %zu\r\n\r\n", body.len);
+    send(s, hdr, (size_t)hl, 0);
+    send(s, body.data, body.len, 0);
+    char resp[8192];
+    int n = 0, r;
+    while ((r = (int)recv(s, resp + n, sizeof(resp) - 1 - (size_t)n, 0)) > 0) n += r;
+    resp[n] = 0;
+    CHECK(strstr(resp, "Sent!") != NULL);
+    close(s);
+    buf_free(&body);
+}
+
+static void wait_loaded(void) {
+    for (int i = 0; i < 400; i++) frames(1);
+}
+
+static void write_file(const char *path, const char *text) {
+    FILE *f = fopen(path, "wb");
+    fputs(text, f);
+    fclose(f);
+}
+
+static void unit_tests(void) {
+    printf("unit tests\n");
+    const char *t =
+        "\xEF\xBB\xBF#EXTM3U x-tvg-url=\"http://epg\"\n"
+        "#EXTINF:-1 tvg-id=\"bbc1\" tvg-name=\"BBC One\" tvg-logo=\"http://l/bbc1.png\" group-title=\"UK, Entertainment\",BBC One HD\r\n"
+        "http://srv/live/u/p/1.m3u8\r\n"
+        "#EXTINF:-1 group-title=\"Sports\",Sky Sports, Main Event\n"
+        "#EXTVLCOPT:http-user-agent=VLC\n"
+        "http://srv/live/u/p/2.ts\n"
+        "\n"
+        "#EXTINF:-1,No Group Channel\n"
+        "relative/3.m3u8\n"
+        "#EXTGRP:Movies\n"
+        "#EXTINF:-1,Film One\n"
+        "http://srv/movie/1.mp4\n"
+        "http://srv/bare.m3u8\n";
+    Playlist pl;
+    int rc = m3u_parse(&pl, t, strlen(t), "http://host/dir/list.m3u?user=a");
+    CHECK(rc == M3U_OK);
+    CHECK(pl.count == 5);
+    if (pl.count == 5) {
+        CHECK(!strcmp(pl_str(&pl, pl.ch[0].name), "BBC One HD"));
+        CHECK(!strcmp(pl_str(&pl, pl.groups[pl.ch[0].group].name), "UK, Entertainment"));
+        CHECK(!strcmp(pl_str(&pl, pl.ch[0].logo), "http://l/bbc1.png"));
+        CHECK(!strcmp(pl_str(&pl, pl.ch[1].name), "Sky Sports, Main Event"));
+        CHECK(!strcmp(pl_str(&pl, pl.ch[1].url), "http://srv/live/u/p/2.ts"));
+        CHECK(!strcmp(pl_str(&pl, pl.ch[2].url), "http://host/dir/relative/3.m3u8"));
+        CHECK(!strcmp(pl_str(&pl, pl.groups[pl.ch[2].group].name), "Other"));
+        CHECK(!strcmp(pl_str(&pl, pl.groups[pl.ch[3].group].name), "Movies"));
+        CHECK(!strcmp(pl_str(&pl, pl.ch[4].name), "bare.m3u8"));
+    }
+    m3u_free(&pl);
+
+    const char *hls = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-STREAM-INF:BANDWIDTH=800000\nlow/index.m3u8\n";
+    CHECK(m3u_parse(&pl, hls, strlen(hls), NULL) == M3U_IS_STREAM);
+    const char *media = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nseg1.ts\n";
+    CHECK(m3u_parse(&pl, media, strlen(media), NULL) == M3U_IS_STREAM);
+    CHECK(m3u_parse(&pl, "#EXTM3U\n\n", 9, NULL) == M3U_EMPTY);
+    const char *plain = "http://a/1.ts\nhttp://a/2.ts\n";
+    CHECK(m3u_parse(&pl, plain, strlen(plain), NULL) == M3U_OK && pl.count == 2);
+    m3u_free(&pl);
+
+    /* big playlist */
+    Buf big = {0};
+    buf_append_str(&big, "#EXTM3U\n");
+    for (int i = 0; i < 60000; i++) {
+        char l[256];
+        snprintf(l, sizeof(l), "#EXTINF:-1 tvg-logo=\"http://logo/%d.png\" group-title=\"Group %d\",Channel %d\nhttp://srv/live/user/pass/%d.ts\n", i, i % 300, i, i);
+        buf_append_str(&big, l);
+    }
+    rc = m3u_parse(&pl, big.data, big.len, NULL);
+    CHECK(rc == M3U_OK && pl.count == 60000 && pl.group_count == 300);
+    m3u_free(&pl);
+    buf_free(&big);
+
+    /* httpd */
+    int rl;
+    const char *get = "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+    char *r = httpd_handle_request(get, (int)strlen(get), &rl);
+    CHECK(r && strstr(r, "Send to PS4"));
+    free(r);
+    const char *post = "POST /send HTTP/1.1\r\nContent-Length: 39\r\n\r\nlink=http%3A%2F%2Fa.com%2Fx.m3u8%3Fa%3D1";
+    r = httpd_handle_request(post, (int)strlen(post), &rl);
+    CHECK(r && strstr(r, "Sent!"));
+    free(r);
+    char *got = NULL;
+    CHECK(httpd_take(&got) && got && !strcmp(got, "http://a.com/x.m3u8?a=1"));
+    free(got);
+
+    /* utf16 round trip */
+    uint16_t w[64];
+    char back[128];
+    utf8_to_utf16("Caf\xC3\xA9 \xE2\x98\x85", w, 64);
+    utf16_to_utf8(w, back, sizeof(back));
+    CHECK(!strcmp(back, "Caf\xC3\xA9 \xE2\x98\x85"));
+
+    yuv_init(3);
+    /* yuv: white, black and pure red in limited range BT.709 */
+    static uint8_t nv[64 * 16 * 3 / 2];
+    memset(nv, 0, sizeof(nv));
+    for (int y = 0; y < 16; y++)
+        for (int x = 0; x < 64; x++) nv[y * 64 + x] = x < 32 ? 235 : 16;
+    for (int y = 0; y < 8; y++)
+        for (int x = 0; x < 64; x += 2) { nv[64 * 16 + y * 64 + x] = 128; nv[64 * 16 + y * 64 + x + 1] = 128; }
+    Canvas c = {0};
+    c.w = 64; c.h = 16; c.stride = 64;
+    c.px = (uint32_t *)calloc(64 * 16, 4);
+    VideoFrame f = {0};
+    f.data = nv; f.width = 64; f.height = 16; f.pitch = 64; f.aspect = 4.0f;
+    yuv_draw_frame(&c, &f);
+    CHECK((c.px[8 * 64 + 5] & 0xFFFFFF) == 0xFFFFFF);
+    CHECK((c.px[8 * 64 + 50] & 0xFFFFFF) == 0x000000);
+    free(c.px);
+}
+
+int main(void) {
+    mkdir("/home/claude/ps4iptv/host/shots", 0777);
+    system("rm -rf /tmp/ps4iptv-test && mkdir -p /tmp/ps4iptv-test/usb0/IPTV /tmp/ps4iptv-test/web");
+    host_http_root = "/tmp/ps4iptv-test/web";
+
+    /* test web content */
+    Buf pl = {0};
+    buf_append_str(&pl, "#EXTM3U\n");
+    const char *groups[] = {"UK Entertainment", "UK Sports", "Movies", "Kids", "News", "Music", "Documentaries"};
+    const char *names[] = {"BBC One HD", "BBC Two HD", "ITV1 HD", "Channel 4 HD", "Channel 5", "Sky Sports Main Event",
+                           "Sky Sports Premier League", "TNT Sports 1", "Eurosport 1", "Film4", "Sky Cinema Premiere",
+                           "Cartoon Network", "CBeebies", "Sky News", "BBC News", "MTV Hits", "Discovery",
+                           "National Geographic", "Al Jazeera English", "Rai 1 HD", "Top Channel (AL)", "Klan Kosova",
+                           "Very long channel name that goes on and on to test truncation in the list view FHD 50fps"};
+    for (int i = 0; i < 64; i++) {
+        char l[512];
+        int gi = i % 7;
+        snprintf(l, sizeof(l), "#EXTINF:-1 tvg-logo=\"\" group-title=\"%s\",%s%s\nhttp://test/live/%d.ts\n",
+                 groups[gi], names[i % 23], i >= 23 ? " (backup)" : "", i);
+        buf_append_str(&pl, l);
+    }
+    write_file("/tmp/ps4iptv-test/web/list.m3u", pl.data);
+    write_file("/tmp/ps4iptv-test/usb0/IPTV/my channels.m3u8", pl.data);
+    write_file("/tmp/ps4iptv-test/usb0/backup.m3u", pl.data);
+    write_file("/tmp/ps4iptv-test/web/stream.m3u8", "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nlow.m3u8\n");
+    buf_free(&pl);
+
+    unit_tests();
+
+    printf("ui walk\n");
+    plat_init();
+    app_init();
+    frames(2);
+    snap("01_home");
+
+    press(BTN_DOWN); press(BTN_UP);
+    press(BTN_CROSS);
+    snap("02_phone");
+
+    phone_send(httpd_port(), "http://test/list.m3u");
+    frames(3);
+    snap("03_loading");
+    wait_loaded();
+    snap("04_channels");
+
+    press(BTN_DOWN); press(BTN_DOWN);
+    press(BTN_SQUARE);
+    press(BTN_DOWN); press(BTN_SQUARE);
+    snap("05_channels_fav_toast");
+    host_time_ms += 5000; frames(2);
+
+    press(BTN_LEFT);
+    press(BTN_DOWN); press(BTN_DOWN); press(BTN_DOWN);
+    snap("06_group_focus");
+    press(BTN_RIGHT);
+
+    host_ime_text = "sport";
+    press(BTN_TRIANGLE);
+    frames(2);
+    host_time_ms += 5000; frames(2);
+    snap("07_search");
+
+    press(BTN_CROSS);
+    frames(2);
+    snap("08_playing_banner");
+    host_time_ms += 7000; frames(3);
+    snap("09_playing_clean");
+    press(BTN_R3);
+    snap("10_playing_info");
+    press(BTN_R3);
+
+    host_player_state = PLAYER_ERROR;
+    press(BTN_DOWN);
+    frames(3);
+    snap("11_playing_error");
+    host_player_state = PLAYER_BUFFERING;
+    host_player_has_frame = 0;
+    press(BTN_CROSS);
+    frames(3);
+    snap("12_tuning_in");
+    host_player_state = PLAYER_PLAYING;
+    host_player_has_frame = 1;
+
+    press(BTN_CIRCLE);
+    press(BTN_OPTIONS);
+    snap("13_home_with_playlist");
+
+    press(BTN_DOWN); press(BTN_DOWN);
+    press(BTN_CROSS);
+    snap("14_usb");
+    press(BTN_CROSS);
+    wait_loaded();
+    snap("15_usb_loaded");
+
+    phone_send(httpd_port(), "http://test/stream.m3u8");
+    wait_loaded();
+    snap("16_single_stream_autoplay");
+
+    press(BTN_CIRCLE);
+    phone_send(httpd_port(), "http://nowhere.example/list.m3u");
+    wait_loaded();
+    snap("17_error_message");
+    press(BTN_CROSS);
+
+    /* restart: should auto-load last playlist */
+    printf("\n%s (%d failures)\n", fails ? "FAILED" : "ALL PASSED", fails);
+    return fails ? 1 : 0;
+}
