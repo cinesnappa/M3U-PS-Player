@@ -24,6 +24,8 @@ extern const char *host_data_dir;
 extern const char *host_http_root;
 extern int host_player_state, host_player_has_frame;
 
+void build_try_list(const char *url);
+const char *try_url_at(int i);
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #c); fails++; } } while (0)
 
@@ -161,6 +163,17 @@ static void unit_tests(void) {
     char *got = NULL;
     CHECK(httpd_take(&got) && got && !strcmp(got, "http://a.com/x.m3u8?a=1"));
     free(got);
+
+    /* channel link fallbacks */
+    build_try_list("https://srv.live:443/live/u/p/123.ts");
+    CHECK(try_url_at(0) && !strcmp(try_url_at(0), "https://srv.live:443/live/u/p/123.m3u8"));
+    CHECK(try_url_at(1) && !strcmp(try_url_at(1), "http://srv.live:443/live/u/p/123.m3u8"));
+    CHECK(try_url_at(2) && !strcmp(try_url_at(2), "https://srv.live:443/live/u/p/123.ts"));
+    CHECK(try_url_at(3) && !strcmp(try_url_at(3), "http://srv.live:443/live/u/p/123.ts"));
+    build_try_list("http://a/b/index.m3u8?token=1");
+    CHECK(try_url_at(0) && !strcmp(try_url_at(0), "http://a/b/index.m3u8?token=1") && !try_url_at(1));
+    build_try_list("http://a/movie/x.ts?k=2");
+    CHECK(try_url_at(1) && !strcmp(try_url_at(1), "http://a/movie/x.m3u8?k=2"));
 
     /* utf16 round trip */
     uint16_t w[64];

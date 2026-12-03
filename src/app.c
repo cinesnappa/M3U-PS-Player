@@ -128,6 +128,8 @@ static struct {
     int have_frame;
     uint64_t play_start, last_frame_ms;
     int last_pstate;
+    char try_url[4][2048];     /* versions of the channel link to try in turn */
+    int try_count, try_idx;
     int frame_phase;           /* 0 none yet, 1 first frame noted, 2 playing fine (phase cleared) */
     uint64_t first_frame_ms;
 
@@ -648,6 +650,50 @@ static void usb_scan(void) {
 /* ------------------------------------------------------------------ */
 /* playback                                                            */
 /* ------------------------------------------------------------------ */
+/* Versions of a channel link worth trying. Xtream-style /live/.../123.ts links
+ * also exist as .m3u8 (HLS), which the PS4 player handles best; https links
+ * that won't connect may work over plain http. */
+static void add_try(const char *u) {
+    if (A.try_count >= 4) return;
+    for (int i = 0; i < A.try_count; i++) if (!strcmp(A.try_url[i], u)) return;
+    snprintf(A.try_url[A.try_count++], sizeof(A.try_url[0]), "%s", u);
+}
+
+static void add_try_with_http(const char *u) {
+    add_try(u);
+    if (str_starts_with_ci(u, "https://")) {
+        char alt[2048];
+        snprintf(alt, sizeof(alt), "http://%s", u + 8);
+        add_try(alt);
+    }
+}
+
+void build_try_list(const char *url) {
+    A.try_count = 0;
+    A.try_idx = 0;
+    size_t len = strcspn(url, "?#");
+    int is_ts = len > 3 && strncasecmp(url + len - 3, ".ts", 3) == 0;
+    char m3u8[2048] = "";
+    if (is_ts && len + 3 < sizeof(m3u8)) {
+        snprintf(m3u8, sizeof(m3u8), "%.*s.m3u8%s", (int)(len - 3), url, url + len);
+    }
+    int xtream = is_ts && strstr(url, "/live/") != NULL;
+    if (xtream) { add_try_with_http(m3u8); add_try_with_http(url); }
+    else { add_try_with_http(url); if (m3u8[0]) add_try_with_http(m3u8); }
+}
+
+const char *try_url_at(int i) { return i < A.try_count ? A.try_url[i] : NULL; }
+
+static void open_try(void) {
+    const char *u = A.try_url[A.try_idx];
+    A.have_frame = 0;
+    A.play_start = A.now;
+    A.last_frame_ms = 0;
+    A.frame_phase = 0;
+    phase_set("open", u);
+    player_open(u);
+}
+
 static void start_playing(int view_pos) {
     if (!A.view_count) return;
     if (view_pos < 0) view_pos = A.view_count - 1;
@@ -662,12 +708,8 @@ static void start_playing(int view_pos) {
     A.banner_until = A.now + 5000;
     A.scr = SCR_PLAYING;
     A.dirty = 1;
-    const char *url = pl_str(&A.pl, A.pl.ch[A.play_ch].url);
-    A.frame_phase = 0;
-    phase_set("open", url);
-    if (!player_open(url)) {
-        /* state will report error; drawn by the playing screen */
-    }
+    build_try_list(pl_str(&A.pl, A.pl.ch[A.play_ch].url));
+    open_try();
 }
 
 static void stop_playing(void) {
@@ -1059,8 +1101,9 @@ static void draw_playing(void) {
         gfx_clear(C, RGB(0, 0, 0));
     }
     const Channel *ch = &A.pl.ch[A.play_ch];
-    int failed = pstate == PLAYER_ERROR || pstate == PLAYER_ENDED ||
-                 (!A.have_frame && A.now - A.play_start > 30000);
+    int last_try = A.try_idx + 1 >= A.try_count;
+    int failed = (last_try || A.have_frame) &&
+                 (pstate == PLAYER_ERROR || pstate == PLAYER_ENDED || (!A.have_frame && A.now - A.play_start > 30000));
     int waiting = !failed && (!A.have_frame || pstate == PLAYER_BUFFERING ||
                                (A.last_frame_ms && A.now - A.last_frame_ms > 1500));
 
@@ -1107,8 +1150,8 @@ static void draw_playing(void) {
     if (A.info) {
         char t[800];
         snprintf(t, sizeof(t),
-                 "Stream: %s\n\nVideo: %dx%d  pitch %d  crop %d/%d/%d/%d  %s  colour fix %s\nPlayer: %s",
-                 pl_str(&A.pl, ch->url), A.frame.width, A.frame.height, A.frame.pitch, A.frame.crop_left,
+                 "Stream (try %d of %d): %s\n\nVideo: %dx%d  pitch %d  crop %d/%d/%d/%d  %s  colour fix %s\nPlayer: %s",
+                 A.try_idx + 1, A.try_count, A.try_count ? A.try_url[A.try_idx] : pl_str(&A.pl, ch->url), A.frame.width, A.frame.height, A.frame.pitch, A.frame.crop_left,
                  A.frame.crop_right, A.frame.crop_top, A.frame.crop_bottom, A.frame.full_range ? "full" : "limited",
                  A.uv_mode ? "B" : "A", player_debug());
         int w = 1500, x = (SCREEN_W - w) / 2, y = 80;
@@ -1353,6 +1396,14 @@ void app_frame(void) {
             A.dirty = 1;
         }
         if (A.frame_phase == 1 && A.now - A.first_frame_ms > 5000) { phase_clear(); A.frame_phase = 2; }
+        if (!A.have_frame && A.try_idx + 1 < A.try_count) {
+            int pst = player_state();
+            if (pst == PLAYER_ERROR || pst == PLAYER_ENDED || A.now - A.play_start > 15000) {
+                A.try_idx++;
+                open_try();
+                A.dirty = 1;
+            }
+        }
         int st = player_state();
         if (st != A.last_pstate) { A.last_pstate = st; A.dirty = 1; }
         if (!A.have_frame) animate = 1;

@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include <orbis/CommonDialog.h>
 #include <orbis/ImeDialog.h>
@@ -226,8 +227,24 @@ static int skip_ssl_check(int id, unsigned int err, void *const certs[], int n, 
     return 1;
 }
 
-int plat_http_get(const char *url, char **out, size_t *outlen, char *err, size_t errlen) {
+/* Plain-English text for PS4 network error codes */
+static const char *net_error_text(unsigned code) {
+    if ((code & 0xFFFFFF00u) == 0x80410100u) {
+        switch (code & 0xFF) {
+        case 61: return "The server refused the connection.";
+        case 60: return "The server took too long to answer.";
+        case 64: case 65: return "The server can't be reached from your network.";
+        case 54: return "The server closed the connection.";
+        }
+    }
+    if (code >= 0x804101E0u && code <= 0x804101FFu) return "The server's name couldn't be found (DNS).";
+    if ((code & 0xFFFF0000u) == 0x80950000u) return "The secure (https) connection failed.";
+    return "Couldn't reach the server.";
+}
+
+static int http_get_once(const char *url, char **out, size_t *outlen, char *err, size_t errlen, int *conn_failed) {
     int ret = 0, tpl = -1, conn = -1, req = -1;
+    *conn_failed = 0;
     unsigned char *chunk = NULL;
     Buf b = {0};
     if (g_http_ctx < 0) {
@@ -244,6 +261,7 @@ int plat_http_get(const char *url, char **out, size_t *outlen, char *err, size_t
 
     conn = sceHttpCreateConnectionWithURL(tpl, url, true);
     if (conn < 0) {
+        *conn_failed = 1;
         snprintf(err, errlen, "That link doesn't look right. Check it and try again.\n%s", url);
         goto done;
     }
@@ -251,9 +269,8 @@ int plat_http_get(const char *url, char **out, size_t *outlen, char *err, size_t
     if (req < 0) { snprintf(err, errlen, "That link doesn't look right.\n%s", url); goto done; }
     int r = sceHttpSendRequest(req, NULL, 0);
     if (r < 0) {
-        snprintf(err, errlen,
-                 "Couldn't reach the server. Check the link and that the PS4 is online (error 0x%08X).\n%s",
-                 (unsigned)r, url);
+        *conn_failed = 1;
+        snprintf(err, errlen, "%s (error 0x%08X)\n%s", net_error_text((unsigned)r), (unsigned)r, url);
         goto done;
     }
     int32_t status = 0;
@@ -293,6 +310,27 @@ done:
     if (conn >= 0) sceHttpDeleteConnection(conn);
     if (tpl >= 0) sceHttpDeleteTemplate(tpl);
     return ret;
+}
+
+/* Try the link; if an https link can't connect, try plain http too
+ * (many IPTV servers only answer on http). */
+int plat_http_get(const char *url, char **out, size_t *outlen, char *err, size_t errlen) {
+    int conn_failed = 0;
+    int r = http_get_once(url, out, outlen, err, errlen, &conn_failed);
+    if (r != 0 || !conn_failed || strncasecmp(url, "https://", 8) != 0) return r;
+    size_t n = strlen(url) + 1;
+    char *alt = (char *)malloc(n);
+    if (!alt) return 0;
+    snprintf(alt, n, "http://%s", url + 8);
+    char err2[512];
+    r = http_get_once(alt, out, outlen, err2, sizeof(err2), &conn_failed);
+    free(alt);
+    if (r == 0) {
+        size_t l = strlen(err);
+        snprintf(err + l, errlen - l, "\n\nPlain http:// didn't work either. Check the link opens in a browser "
+                                      "on a device on the same Wi-Fi.");
+    }
+    return r;
 }
 
 /* PS4 sockets (BSD layout) */
