@@ -134,6 +134,7 @@ uint64_t plat_now_ms(void) { return sceKernelGetProcessTime() / 1000; }
 void plat_sleep_ms(int ms) { sceKernelUsleep((uint32_t)ms * 1000); }
 const char *plat_data_dir(void) { return "/data/ps4iptv"; }
 void plat_mkdir(const char *path) { sceKernelMkdir(path, 0777); }
+void plat_remove(const char *path) { sceKernelUnlink(path); }
 
 #define PS4_O_DIRECTORY 0x00020000
 

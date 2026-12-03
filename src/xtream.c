@@ -47,6 +47,60 @@ int xtream_from_url(const char *url, XtreamLogin *x) {
     return 1;
 }
 
+int xtream_make(XtreamLogin *x, const char *server, const char *user, const char *pass) {
+    char s[600];
+    snprintf(s, sizeof(s), "%s", server ? server : "");
+    str_trim_inplace(s);
+    memset(x, 0, sizeof(*x));
+    if (!s[0]) return 0;
+    char full[700];
+    if (!str_starts_with_ci(s, "http://") && !str_starts_with_ci(s, "https://")) snprintf(full, sizeof(full), "http://%s", s);
+    else snprintf(full, sizeof(full), "%s", s);
+    XtreamLogin from_link;
+    int had_link = xtream_from_url(full, &from_link);
+    if (had_link) *x = from_link;
+    else {
+        /* drop any query and a trailing get.php / player_api.php, keep the rest of the path */
+        full[strcspn(full, "?#")] = 0;
+        size_t n = strlen(full);
+        if (n >= 7 && !strcasecmp(full + n - 7, "get.php")) full[n - 7] = 0;
+        else if (n >= 14 && !strcasecmp(full + n - 14, "player_api.php")) full[n - 14] = 0;
+        n = strlen(full);
+        if (n == 0 || full[n - 1] != '/') { if (n + 1 < sizeof(full)) { full[n] = '/'; full[n + 1] = 0; } }
+        snprintf(x->base, sizeof(x->base), "%s", full);
+    }
+    if (user && *user) snprintf(x->user, sizeof(x->user), "%s", user);
+    if (pass && *pass) snprintf(x->pass, sizeof(x->pass), "%s", pass);
+    str_trim_inplace(x->user);
+    str_trim_inplace(x->pass);
+    return x->base[0] && x->user[0] && x->pass[0];
+}
+
+int xtream_check_auth(const char *json, size_t len, char *err, size_t errlen) {
+    char *t = str_ndup(json, len < 65536 ? len : 65536);
+    if (!t) return 1;
+    /* remove spaces so "auth": 0 and "auth":0 look the same */
+    char *w = t;
+    for (char *r = t; *r; r++) if (*r != ' ' && *r != '\n' && *r != '\r' && *r != '\t') *w++ = *r;
+    *w = 0;
+    int ok = 1;
+    if (strstr(t, "\"auth\":0") || strstr(t, "\"auth\":\"0\"")) {
+        snprintf(err, errlen, "The server says the username or password is wrong.");
+        ok = 0;
+    } else if (str_find_ci(t, "\"status\":\"Expired\"")) {
+        snprintf(err, errlen, "The server says this account has expired.");
+        ok = 0;
+    } else if (str_find_ci(t, "\"status\":\"Banned\"") || str_find_ci(t, "\"status\":\"Disabled\"")) {
+        snprintf(err, errlen, "The server says this account is disabled.");
+        ok = 0;
+    } else if (!strstr(t, "user_info") && !strstr(t, "server_info")) {
+        snprintf(err, errlen, "That server didn't answer like an Xtream Codes server. Check the server address.");
+        ok = 0;
+    }
+    free(t);
+    return ok;
+}
+
 void xtream_api_url(const XtreamLogin *x, const char *action, char *out, size_t n) {
     snprintf(out, n, "%splayer_api.php?username=%s&password=%s%s%s", x->base, x->user, x->pass,
              action ? "&action=" : "", action ? action : "");

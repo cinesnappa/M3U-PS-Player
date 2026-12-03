@@ -46,6 +46,7 @@ void plat_tcp_close(int s);
 typedef void (*DirCb)(void *ud, const char *name, int is_dir, uint64_t size);
 int  plat_list_dir(const char *path, DirCb cb, void *ud);
 void plat_mkdir(const char *path);
+void plat_remove(const char *path);
 
 /* On-screen keyboard */
 int  plat_ime_open(const char *title, const char *initial);  /* 1 if started */

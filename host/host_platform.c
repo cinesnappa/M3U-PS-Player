@@ -129,6 +129,7 @@ int plat_list_dir(const char *path, DirCb cb, void *ud) {
 }
 
 void plat_mkdir(const char *path) { mkdir(path, 0777); }
+void plat_remove(const char *path) { unlink(path); }
 
 static int ime_open;
 int plat_ime_open(const char *title, const char *initial) {

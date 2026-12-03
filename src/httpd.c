@@ -22,6 +22,8 @@ static const char PAGE_HEAD[] =
     "body{margin:0;font-family:-apple-system,Segoe UI,Roboto,sans-serif;background:#0d1320;color:#e8edf7}"
     ".w{max-width:560px;margin:0 auto;padding:24px 18px}"
     "h1{font-size:24px;margin:8px 0 4px}p{color:#9fb0cc;line-height:1.45;margin:8px 0}"
+    "input{width:100%;box-sizing:border-box;margin-top:10px;border-radius:12px;border:1px solid #2a3a57;"
+    "background:#141d2e;color:#fff;font-size:16px;padding:14px}"
     "textarea{width:100%;box-sizing:border-box;min-height:140px;border-radius:12px;border:1px solid #2a3a57;"
     "background:#141d2e;color:#fff;font-size:16px;padding:12px}"
     "button{width:100%;margin-top:14px;padding:16px;border:0;border-radius:12px;background:#2f7cf6;color:#fff;"
@@ -36,6 +38,13 @@ static const char PAGE_FORM[] =
     "<form method=post action=/send>"
     "<textarea name=link autofocus placeholder='http://example.com/playlist.m3u8'></textarea>"
     "<button type=submit>Send to PS4</button></form>"
+    "<h1 style='margin-top:34px'>Xtream Codes login</h1>"
+    "<p>Or enter the server, username and password from your IPTV provider.</p>"
+    "<form method=post action=/xtream>"
+    "<input name=server placeholder='Server, e.g. http://example.com:8080' autocapitalize=off autocorrect=off>"
+    "<input name=username placeholder='Username' autocapitalize=off autocorrect=off>"
+    "<input name=password placeholder='Password' autocapitalize=off autocorrect=off>"
+    "<button type=submit>Send login to PS4</button></form>"
     "<p><small>Your phone and PS4 need to be on the same Wi-Fi network.</small></p>";
 
 static const char PAGE_OK[] =
@@ -126,6 +135,28 @@ char *httpd_handle_request(const char *req, int reqlen, int *resp_len) {
         }
         set_pending(link);
         return make_response(200, "OK", PAGE_OK, resp_len);
+    }
+    if (is_post && strncmp(path, "/xtream", 7) == 0) {
+        const char *body = hdr_end;
+        int blen = reqlen - (int)(hdr_end - req);
+        char *sv = form_field(body, blen, "server"), *us = form_field(body, blen, "username"),
+             *pw = form_field(body, blen, "password");
+        char *resp = NULL;
+        if (sv && us && pw) { str_trim_inplace(sv); str_trim_inplace(us); str_trim_inplace(pw); }
+        if (!sv || !us || !pw || !*sv || !*us || !*pw) {
+            resp = make_response(200, "OK", "<h1>Something's missing</h1><p>Fill in the server, username and password.</p>"
+                                            "<p><a style='color:#7fb0ff' href='/'>Try again</a></p>", resp_len);
+        } else {
+            Buf b = {0};
+            buf_append_str(&b, XTREAM_MARK);
+            buf_append_str(&b, sv); buf_append_str(&b, "\n");
+            buf_append_str(&b, us); buf_append_str(&b, "\n");
+            buf_append_str(&b, pw);
+            set_pending(b.data);
+            resp = make_response(200, "OK", PAGE_OK, resp_len);
+        }
+        free(sv); free(us); free(pw);
+        return resp;
     }
     if (strncmp(path, "/favicon", 8) == 0) {
         const char *nf = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";

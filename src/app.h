@@ -1,7 +1,7 @@
 #ifndef APP_H
 #define APP_H
 
-#define APP_VERSION "1.03"
+#define APP_VERSION "1.10"
 
 int  app_init(void);
 void app_frame(void);      /* one iteration of the main loop */

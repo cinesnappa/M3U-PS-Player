@@ -55,6 +55,27 @@ static void snap(const char *name) {
     printf("  shot %s\n", name);
 }
 
+static void phone_post(int port, const char *path, const char *body) {
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a = {0};
+    a.sin_family = AF_INET;
+    a.sin_port = htons((uint16_t)port);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(connect(s, (struct sockaddr *)&a, sizeof(a)) == 0);
+    char hdr[256];
+    int hl = snprintf(hdr, sizeof(hdr), "POST %s HTTP/1.1\r\nHost: x\r\nContent-Length: %zu\r\n\r\n", path, strlen(body));
+    send(s, hdr, (size_t)hl, 0);
+    send(s, body, strlen(body), 0);
+    char resp[16384];
+    int n = 0, r;
+    while ((r = (int)recv(s, resp + n, sizeof(resp) - 1 - (size_t)n, 0)) > 0) n += r;
+    resp[n] = 0;
+    CHECK(strstr(resp, "Sent!") != NULL);
+    close(s);
+}
+
+static int file_exists(const char *p) { FILE *f = fopen(p, "rb"); if (f) fclose(f); return f != NULL; }
+
 static void phone_send(int port, const char *link) {
     int s = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in a = {0};
@@ -266,6 +287,10 @@ int main(void) {
                "{\"name\":\"ITV1 HD\",\"stream_id\":12,\"category_id\":\"1\"},"
                "{\"name\":\"Top Channel\",\"stream_id\":21,\"category_id\":\"2\"},"
                "{\"name\":\"Klan Kosova\",\"stream_id\":22,\"category_id\":\"2\"}]");
+    write_file("/tmp/ps4iptv-test/web/player_api.php_username_u_password_p",
+               "{\"user_info\":{\"username\":\"u\",\"auth\":1,\"status\":\"Active\"},\"server_info\":{\"url\":\"test\"}}");
+    write_file("/tmp/ps4iptv-test/web/player_api.php_username_bad_password_x",
+               "{\"user_info\":{\"auth\":0}}");
     write_file("/tmp/ps4iptv-test/web/stream.m3u8", "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nlow.m3u8\n");
     buf_free(&pl);
 
@@ -329,7 +354,7 @@ int main(void) {
     press(BTN_OPTIONS);
     snap("13_home_with_playlist");
 
-    press(BTN_DOWN); press(BTN_DOWN);
+    press(BTN_DOWN); press(BTN_DOWN); press(BTN_DOWN); press(BTN_DOWN);   /* Open a playlist from USB */
     press(BTN_CROSS);
     snap("14_usb");
     press(BTN_CROSS);
@@ -351,6 +376,53 @@ int main(void) {
     phone_send(httpd_port(), "http://test/get.php?username=u&password=p&type=m3u_plus&output=ts");
     wait_loaded();
     snap("19_xtream_fallback");
+
+    /* ---- v1.10: Xtream login form, saved playlists, deleting ---- */
+    press(BTN_OPTIONS);
+    snap("20_home");
+    press(BTN_DOWN); press(BTN_DOWN);   /* Log in with Xtream Codes */
+    press(BTN_CROSS);
+    host_ime_text = "http://test"; press(BTN_CROSS); frames(2);
+    host_ime_text = "u"; press(BTN_CROSS); frames(2);
+    host_ime_text = "p"; press(BTN_CROSS); frames(2);
+    snap("21_xtream_form");
+    press(BTN_CROSS);                   /* Log in */
+    wait_loaded();
+    snap("22_xtream_loaded");
+    CHECK(file_exists("/tmp/ps4iptv-test/playlists.txt"));
+
+    /* wrong password sent from the phone */
+    phone_post(httpd_port(), "/xtream", "server=http%3A%2F%2Ftest&username=bad&password=x");
+    wait_loaded();
+    snap("23_xtream_bad_login");
+    press(BTN_CROSS);
+
+    /* a pasted playlist (creates a pasted_ file we own) */
+    phone_send(httpd_port(), "#EXTM3U\n#EXTINF:-1,Pasted One\nhttp://test/live/1.ts\n");
+    wait_loaded();
+
+    press(BTN_OPTIONS);
+    press(BTN_DOWN);                    /* My playlists */
+    press(BTN_CROSS);
+    snap("24_playlists");
+    press(BTN_SQUARE);
+    snap("25_confirm_delete");
+    press(BTN_CROSS);                   /* deletes the pasted playlist (top of the list) */
+    {
+        int pasted_left = 0;
+        char *d = NULL; size_t dl;
+        system("ls /tmp/ps4iptv-test | grep -c '^pasted' > /tmp/ps4iptv-count.txt");
+        if (read_whole_file("/tmp/ps4iptv-count.txt", &d, &dl, 64)) { pasted_left = atoi(d); free(d); }
+        CHECK(pasted_left == 0);
+    }
+    snap("26_after_delete");
+    press(BTN_TRIANGLE);
+    press(BTN_CROSS);
+    snap("27_deleted_everything");
+    CHECK(!file_exists("/tmp/ps4iptv-test/playlists.txt"));
+    CHECK(!file_exists("/tmp/ps4iptv-test/last.txt"));
+    press(BTN_CIRCLE);
+    snap("28_home_after_delete");
 
     /* restart after a crash while downloading: report it, don't auto-load */
     write_file("/tmp/ps4iptv-test/phase.txt", "download|http://example.com/get.php?type=m3u_plus");

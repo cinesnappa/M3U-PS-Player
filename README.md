@@ -12,8 +12,15 @@ link sent from your phone (QR code), a USB drive, or the on-screen keyboard.
 ![Home](docs/01_home.png)
 ![Send from phone](docs/02_phone.png)
 ![Channels](docs/07_search.png)
+![Xtream login](docs/03_xtream.png)
+![My playlists](docs/04_playlists.png)
 
 ## Use
+- **Log in with Xtream Codes**: enter your provider's server, username and password with the
+  PS4 keyboard, or on your phone (scan the QR code and use the Xtream form on the page).
+- **My playlists**: every link, file or login you open is saved here. Press ✕ to open one,
+  □ to delete it (pasted playlists and saved passwords are removed too), △ to delete
+  everything including favourites.
 - **Send a link from my phone**: scan the QR code with your phone (same Wi-Fi), paste your
   link, tap *Send to PS4*. You can also paste the whole playlist text.
 - **Open a playlist from USB**: put `.m3u` / `.m3u8` files on the top level of the drive or in
@@ -36,7 +43,7 @@ link sent from your phone (QR code), a USB drive, or the on-screen keyboard.
 | | R3 | Technical info (for troubleshooting) |
 | | L3 | Switch colour fix A/B (if colours look wrong) |
 
-Settings and favourites are stored in `/data/ps4iptv/`.
+Settings, saved playlists/logins and favourites are stored in `/data/ps4iptv/`.
 
 ## Good to know
 - Video uses the PS4's own player (hardware decoding). HLS links (`.m3u8`) work best. If your

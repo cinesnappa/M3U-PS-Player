@@ -48,10 +48,20 @@
 /* ------------------------------------------------------------------ */
 /* state                                                               */
 /* ------------------------------------------------------------------ */
-typedef enum { SCR_HOME, SCR_PHONE, SCR_USB, SCR_LOADING, SCR_CHANNELS, SCR_PLAYING } Screen;
-typedef enum { SRC_NONE, SRC_URL, SRC_FILE, SRC_TEXT } SrcKind;
+typedef enum { SCR_HOME, SCR_PHONE, SCR_USB, SCR_LOADING, SCR_CHANNELS, SCR_PLAYING, SCR_PLAYLISTS, SCR_XTREAM } Screen;
+typedef enum { SRC_NONE, SRC_URL, SRC_FILE, SRC_TEXT, SRC_XTREAM } SrcKind;
 enum { GE_ALL, GE_FAV, GE_SEARCH, GE_GROUP };
-enum { IME_NONE, IME_URL, IME_SEARCH };
+enum { IME_NONE, IME_URL, IME_SEARCH, IME_XT_SERVER, IME_XT_USER, IME_XT_PASS };
+enum { CONF_NONE, CONF_DEL_ONE, CONF_DEL_ALL };
+
+#define MAX_SAVED 40
+typedef struct {
+    int  kind;        /* SRC_URL, SRC_FILE or SRC_XTREAM */
+    char name[160];
+    char src[1024];   /* link, file path, or Xtream server */
+    char user[256];
+    char pass[256];
+} SavedPl;
 
 typedef struct { int kind, gidx; } GroupEntry;
 typedef struct { char path[512]; char label[256]; uint64_t size; } UsbFile;
@@ -60,13 +70,14 @@ typedef struct {
     /* input */
     SrcKind kind;
     char   *src;
+    char   *user, *pass;      /* Xtream login */
     /* output */
     int      ok;
     int      autoplay;
     Playlist pl;
     SrcKind  save_kind;
     char    *save_src;
-    char     err[512];
+    char     err[768];
 } LoadJob;
 
 static struct {
@@ -101,8 +112,24 @@ static struct {
     int have_pl;
     SrcKind src_kind;
     char src[2048];
-    SrcKind saved_kind;
+    char src_user[256], src_pass[256];
+    SrcKind saved_kind;               /* last playlist (reopened at start) */
     char saved_src[2048];
+    char saved_user[256], saved_pass[256];
+
+    /* my playlists */
+    SavedPl saved[MAX_SAVED];
+    int saved_count, pls_sel;
+
+    /* xtream form */
+    char xt_server[512], xt_user[256], xt_pass[256];
+    int xt_sel;
+
+    /* confirm dialog */
+    int  confirm;            /* CONF_* */
+    int  confirm_arg;
+    char confirm_title[160];
+    char confirm_body[512];
 
     /* channel browser */
     GroupEntry *ge;
@@ -202,17 +229,47 @@ static int is_http(const char *s) { return str_starts_with_ci(s, "http://") || s
 /* ------------------------------------------------------------------ */
 static void settings_path(char *out, size_t n, const char *file) { path_join(out, n, plat_data_dir(), file); }
 
-static void save_last_source(SrcKind k, const char *src) {
+static const char *kind_word(int k) { return k == SRC_FILE ? "file" : k == SRC_XTREAM ? "xtream" : "url"; }
+static int kind_from_word(const char *w) {
+    return !strcmp(w, "file") ? SRC_FILE : !strcmp(w, "xtream") ? SRC_XTREAM : !strcmp(w, "url") ? SRC_URL : SRC_NONE;
+}
+
+/* split text into up to n lines (in place); returns number of lines */
+static int split_lines(char *s, char **out, int n, char sep) {
+    int c = 0;
+    while (c < n) {
+        out[c++] = s;
+        char *e = strchr(s, sep);
+        if (!e) break;
+        *e = 0;
+        if (e > s && e[-1] == '\r') e[-1] = 0;
+        s = e + 1;
+    }
+    return c;
+}
+
+static void save_last_source(SrcKind k, const char *src, const char *user, const char *pass) {
     char p[600];
     settings_path(p, sizeof(p), "last.txt");
     Buf b = {0};
-    buf_append_str(&b, k == SRC_FILE ? "file\n" : "url\n");
-    buf_append_str(&b, src);
-    buf_append_str(&b, "\n");
+    buf_append_str(&b, kind_word(k)); buf_append_str(&b, "\n");
+    buf_append_str(&b, src); buf_append_str(&b, "\n");
+    buf_append_str(&b, user ? user : ""); buf_append_str(&b, "\n");
+    buf_append_str(&b, pass ? pass : ""); buf_append_str(&b, "\n");
     write_whole_file(p, b.data, b.len);
     buf_free(&b);
     A.saved_kind = k;
     snprintf(A.saved_src, sizeof(A.saved_src), "%s", src);
+    snprintf(A.saved_user, sizeof(A.saved_user), "%s", user ? user : "");
+    snprintf(A.saved_pass, sizeof(A.saved_pass), "%s", pass ? pass : "");
+}
+
+static void clear_last_source(void) {
+    char p[600];
+    settings_path(p, sizeof(p), "last.txt");
+    plat_remove(p);
+    A.saved_kind = SRC_NONE;
+    A.saved_src[0] = A.saved_user[0] = A.saved_pass[0] = 0;
 }
 
 static void load_last_source(void) {
@@ -221,17 +278,118 @@ static void load_last_source(void) {
     settings_path(p, sizeof(p), "last.txt");
     A.saved_kind = SRC_NONE;
     if (!read_whole_file(p, &data, &len, 65536)) return;
-    char *nl = strchr(data, '\n');
-    if (nl) {
-        *nl = 0;
-        char *src = nl + 1;
-        str_trim_inplace(src);
-        if (*src) {
-            A.saved_kind = strcmp(data, "file") == 0 ? SRC_FILE : SRC_URL;
-            snprintf(A.saved_src, sizeof(A.saved_src), "%s", src);
-        }
+    char *ln[4] = {0};
+    int n = split_lines(data, ln, 4, '\n');
+    if (n >= 2 && ln[1][0]) {
+        A.saved_kind = kind_from_word(ln[0]);
+        snprintf(A.saved_src, sizeof(A.saved_src), "%s", ln[1]);
+        snprintf(A.saved_user, sizeof(A.saved_user), "%s", n > 2 ? ln[2] : "");
+        snprintf(A.saved_pass, sizeof(A.saved_pass), "%s", n > 3 ? ln[3] : "");
+        str_trim_inplace(A.saved_src);
+        if (A.saved_kind == SRC_XTREAM && (!A.saved_user[0] || !A.saved_pass[0])) A.saved_kind = SRC_NONE;
     }
     free(data);
+}
+
+/* ---- my playlists: one per line, kind TAB name TAB source TAB user TAB pass ---- */
+static void clean_field(char *s) { for (; *s; s++) if (*s == '\t' || *s == '\n' || *s == '\r') *s = ' '; }
+
+static void saved_write(void) {
+    char p[600];
+    settings_path(p, sizeof(p), "playlists.txt");
+    Buf b = {0};
+    for (int i = 0; i < A.saved_count; i++) {
+        SavedPl *s = &A.saved[i];
+        clean_field(s->name); clean_field(s->src); clean_field(s->user); clean_field(s->pass);
+        buf_append_str(&b, kind_word(s->kind)); buf_append_str(&b, "\t");
+        buf_append_str(&b, s->name); buf_append_str(&b, "\t");
+        buf_append_str(&b, s->src); buf_append_str(&b, "\t");
+        buf_append_str(&b, s->user); buf_append_str(&b, "\t");
+        buf_append_str(&b, s->pass); buf_append_str(&b, "\n");
+    }
+    if (b.len) write_whole_file(p, b.data, b.len);
+    else plat_remove(p);
+    buf_free(&b);
+}
+
+static void saved_read(void) {
+    char p[600], *data = NULL;
+    size_t len;
+    A.saved_count = 0;
+    settings_path(p, sizeof(p), "playlists.txt");
+    if (!read_whole_file(p, &data, &len, 1024 * 1024)) return;
+    char *line = data;
+    while (*line && A.saved_count < MAX_SAVED) {
+        char *e = strchr(line, '\n');
+        if (e) *e = 0;
+        char *f[5] = {0};
+        int n = split_lines(line, f, 5, '\t');
+        if (n >= 3 && kind_from_word(f[0]) != SRC_NONE && f[2][0]) {
+            SavedPl *s = &A.saved[A.saved_count++];
+            memset(s, 0, sizeof(*s));
+            s->kind = kind_from_word(f[0]);
+            snprintf(s->name, sizeof(s->name), "%s", f[1]);
+            snprintf(s->src, sizeof(s->src), "%s", f[2]);
+            if (n > 3) snprintf(s->user, sizeof(s->user), "%s", f[3]);
+            if (n > 4) snprintf(s->pass, sizeof(s->pass), "%s", f[4]);
+        }
+        if (!e) break;
+        line = e + 1;
+    }
+    free(data);
+}
+
+static void host_of(const char *url, char *out, size_t n) {
+    const char *h = strstr(url, "://");
+    h = h ? h + 3 : url;
+    size_t l = strcspn(h, "/?#:");
+    if (l >= n) l = n - 1;
+    memcpy(out, h, l);
+    out[l] = 0;
+}
+
+static void make_saved_name(int kind, const char *src, const char *user, char *out, size_t n) {
+    char host[200];
+    if (kind == SRC_XTREAM) {
+        host_of(src, host, sizeof(host));
+        snprintf(out, n, "%s  \xC2\xB7  %s", host, user);
+    } else if (kind == SRC_FILE) {
+        const char *b = strrchr(src, '/');
+        b = b ? b + 1 : src;
+        if (!strncmp(b, "pasted", 6)) snprintf(out, n, "Pasted from phone");
+        else snprintf(out, n, "%s", b);
+    } else {
+        host_of(src, host, sizeof(host));
+        snprintf(out, n, "%s", host[0] ? host : src);
+    }
+}
+
+static int saved_matches(const SavedPl *s, int kind, const char *src, const char *user) {
+    return s->kind == kind && !strcmp(s->src, src) && !strcmp(s->user, user ? user : "");
+}
+
+/* add (or move to the top) after a successful load */
+static void saved_add(int kind, const char *src, const char *user, const char *pass) {
+    SavedPl e;
+    memset(&e, 0, sizeof(e));
+    e.kind = kind;
+    snprintf(e.src, sizeof(e.src), "%s", src);
+    snprintf(e.user, sizeof(e.user), "%s", user ? user : "");
+    snprintf(e.pass, sizeof(e.pass), "%s", pass ? pass : "");
+    make_saved_name(kind, src, e.user, e.name, sizeof(e.name));
+    int at = -1;
+    for (int i = 0; i < A.saved_count; i++) if (saved_matches(&A.saved[i], kind, src, e.user)) { at = i; break; }
+    if (at < 0) at = A.saved_count < MAX_SAVED ? A.saved_count++ : MAX_SAVED - 1;
+    memmove(&A.saved[1], &A.saved[0], (size_t)at * sizeof(SavedPl));
+    A.saved[0] = e;
+    saved_write();
+}
+
+/* a pasted playlist is a file we made ourselves, so deleting removes it too */
+static int is_our_file(const char *path) {
+    size_t dl = strlen(plat_data_dir());
+    if (strncmp(path, plat_data_dir(), dl) != 0 || path[dl] != '/') return 0;
+    return !strncmp(path + dl + 1, "pasted", 6);
 }
 
 /* Crash tracing: note what we are about to do; cleared when it worked. If the
@@ -417,42 +575,57 @@ static void ge_label(const GroupEntry *g, char *out, size_t n, int *count) {
 /* ------------------------------------------------------------------ */
 /* loading                                                             */
 /* ------------------------------------------------------------------ */
-/* Log in to an Xtream-style account and build the channel list ourselves.
- * Used when the provider won't hand out the M3U file. */
-static int try_xtream(LoadJob *j, char **text, size_t *len) {
-    XtreamLogin x;
-    if (!xtream_from_url(j->src, &x)) return 0;
-    char url[2048], err[512] = "";
+/* Read an Xtream account's live channels through player_api.php and turn
+ * them into M3U text. check_auth: first ask the server if the login is valid. */
+static int xtream_fetch(const XtreamLogin *x, int check_auth, char **text, size_t *len, char *err, size_t errlen) {
+    char url[2048];
     char *cats = NULL, *streams = NULL;
     size_t cl = 0, sl = 0;
-    xtream_api_url(&x, "get_live_categories", url, sizeof(url));
-    phase_set("download", "xtream categories");
-    if (plat_http_get(url, &cats, &cl, err, sizeof(err)) != 1) { cats = NULL; cl = 0; }
-    xtream_api_url(&x, "get_live_streams", url, sizeof(url));
-    phase_set("download", "xtream channels");
-    int r = plat_http_get(url, &streams, &sl, err, sizeof(err));
-    phase_clear();
-    if (r != 1) {
-        size_t l = strlen(j->err);
-        snprintf(j->err + l, sizeof(j->err) - l, "\n\nLogging in to the account directly didn't work either: %s", err);
-        free(cats);
-        return 0;
+    if (check_auth) {
+        char *info = NULL;
+        size_t il = 0;
+        xtream_api_url(x, NULL, url, sizeof(url));
+        phase_set("download", "xtream login");
+        int r = plat_http_get(url, &info, &il, err, errlen);
+        phase_clear();
+        if (r != 1) return 0;
+        int ok = xtream_check_auth(info, il, err, errlen);
+        free(info);
+        if (!ok) return 0;
     }
+    xtream_api_url(x, "get_live_categories", url, sizeof(url));
+    phase_set("download", "xtream categories");
+    char e2[512];
+    if (plat_http_get(url, &cats, &cl, e2, sizeof(e2)) != 1) { cats = NULL; cl = 0; }
+    xtream_api_url(x, "get_live_streams", url, sizeof(url));
+    phase_set("download", "xtream channels");
+    int r = plat_http_get(url, &streams, &sl, err, errlen);
+    phase_clear();
+    if (r != 1) { free(cats); return 0; }
     int count = 0;
     phase_set("read", "xtream channel list");
-    char *m3u = xtream_to_m3u(&x, cats, cl, streams, sl, len, &count);
+    char *m3u = xtream_to_m3u(x, cats, cl, streams, sl, len, &count);
     phase_clear();
     free(cats);
     free(streams);
     if (!m3u || count == 0) {
         free(m3u);
-        size_t l = strlen(j->err);
-        snprintf(j->err + l, sizeof(j->err) - l,
-                 "\n\nThe account login worked but no channels came back. Check your subscription is active.");
+        snprintf(err, errlen, "The login worked but no live channels came back. Check your subscription is active.");
         return 0;
     }
     *text = m3u;
     return 1;
+}
+
+/* A get.php link the provider refused: try the same account through the login API. */
+static int try_xtream(LoadJob *j, char **text, size_t *len) {
+    XtreamLogin x;
+    if (!xtream_from_url(j->src, &x)) return 0;
+    char err[512] = "";
+    if (xtream_fetch(&x, 0, text, len, err, sizeof(err))) return 1;
+    size_t l = strlen(j->err);
+    snprintf(j->err + l, sizeof(j->err) - l, "\n\nLogging in to the account directly didn't work either: %s", err);
+    return 0;
 }
 
 static void *load_main(void *arg) {
@@ -462,7 +635,19 @@ static void *load_main(void *arg) {
     const char *base = NULL;
     j->ok = 0;
 
-    if (j->kind == SRC_URL) {
+    if (j->kind == SRC_XTREAM) {
+        XtreamLogin x;
+        if (!xtream_make(&x, j->src, j->user, j->pass)) {
+            snprintf(j->err, sizeof(j->err), "Fill in the server, username and password.");
+            return NULL;
+        }
+        if (!xtream_fetch(&x, 1, &text, &len, j->err, sizeof(j->err))) return NULL;
+        j->save_kind = SRC_XTREAM;
+        j->save_src = str_dup(x.base);
+        free(j->user); free(j->pass);
+        j->user = str_dup(x.user);
+        j->pass = str_dup(x.pass);
+    } else if (j->kind == SRC_URL) {
         char ext[16];
         url_path_ext(j->src, ext, sizeof(ext));
         /* Direct video links: play them, never download them */
@@ -499,15 +684,17 @@ static void *load_main(void *arg) {
         text = j->src;
         len = strlen(text);
         j->src = NULL;
-        char p[600];
-        settings_path(p, sizeof(p), "pasted.m3u");
+        char p[600], fn[64];
+        snprintf(fn, sizeof(fn), "pasted_%llu.m3u", (unsigned long long)plat_now_ms());
+        settings_path(p, sizeof(p), fn);
         write_whole_file(p, text, len);
         j->save_kind = SRC_FILE;
         j->save_src = str_dup(p);
     }
 
     char pd[200];
-    snprintf(pd, sizeof(pd), "%zu bytes from %s", len, j->kind == SRC_URL ? "link" : j->kind == SRC_FILE ? "file" : "phone text");
+    snprintf(pd, sizeof(pd), "%zu bytes from %s", len,
+             j->kind == SRC_URL ? "link" : j->kind == SRC_FILE ? "file" : j->kind == SRC_XTREAM ? "xtream" : "phone text");
     phase_set("read", pd);
     int rc = m3u_parse(&j->pl, text, len, base);
     phase_clear();
@@ -541,7 +728,7 @@ static void *load_thread(void *arg) {
     return NULL;
 }
 
-static void start_load(SrcKind kind, const char *src) {
+static void start_load_ex(SrcKind kind, const char *src, const char *user, const char *pass) {
     if (A.loading) {
         toast("Still finishing the last request. Try again in a moment.");
         return;
@@ -551,12 +738,15 @@ static void start_load(SrcKind kind, const char *src) {
     if (!j) return;
     j->kind = kind;
     j->src = str_dup(src);
+    j->user = str_dup(user ? user : "");
+    j->pass = str_dup(pass ? pass : "");
     A.job = j;
     A.loading = 1;
     A.load_done = 0;
     A.load_cancelled = 0;
     A.load_start = A.now;
     if (kind == SRC_TEXT) snprintf(A.load_desc, sizeof(A.load_desc), "Playlist pasted from your phone");
+    else if (kind == SRC_XTREAM) snprintf(A.load_desc, sizeof(A.load_desc), "Logging in to %s as %s", src, user);
     else snprintf(A.load_desc, sizeof(A.load_desc), "%s", src);
     if (A.scr != SCR_LOADING) A.back_scr = A.scr == SCR_PLAYING ? SCR_CHANNELS : A.scr;
     A.scr = SCR_LOADING;
@@ -564,6 +754,8 @@ static void start_load(SrcKind kind, const char *src) {
     if (thread_start(&A.load_thr, load_thread, j, 2 * 1024 * 1024) != 0) {
         A.loading = 0;
         free(j->src);
+        free(j->user);
+        free(j->pass);
         free(j);
         A.job = NULL;
         A.scr = A.back_scr;
@@ -571,8 +763,31 @@ static void start_load(SrcKind kind, const char *src) {
     }
 }
 
+static void start_load(SrcKind kind, const char *src) { start_load_ex(kind, src, "", ""); }
+
+static void start_xtream(const char *server, const char *user, const char *pass) {
+    /* copy first: the arguments may be the form fields themselves */
+    char sv[512], us[256], pw[256];
+    snprintf(sv, sizeof(sv), "%s", server);
+    snprintf(us, sizeof(us), "%s", user);
+    snprintf(pw, sizeof(pw), "%s", pass);
+    memcpy(A.xt_server, sv, sizeof(sv));
+    memcpy(A.xt_user, us, sizeof(us));
+    memcpy(A.xt_pass, pw, sizeof(pw));
+    start_load_ex(SRC_XTREAM, sv, us, pw);
+}
+
 /* Text typed or sent from the phone: decide what it is */
 static void handle_user_input(const char *raw) {
+    size_t ml = strlen(XTREAM_MARK);
+    if (!strncmp(raw, XTREAM_MARK, ml)) {
+        char *t = str_dup(raw + ml);
+        if (!t) return;
+        char *f[3] = {0};
+        if (split_lines(t, f, 3, '\n') == 3) start_xtream(f[0], f[1], f[2]);
+        free(t);
+        return;
+    }
     char *t = str_dup(raw);
     if (!t) return;
     str_trim_inplace(t);
@@ -604,7 +819,12 @@ static void finish_load(void) {
         A.have_pl = 1;
         A.src_kind = j->save_kind;
         snprintf(A.src, sizeof(A.src), "%s", j->save_src ? j->save_src : "");
-        if (j->save_src) save_last_source(j->save_kind, j->save_src);
+        snprintf(A.src_user, sizeof(A.src_user), "%s", j->save_kind == SRC_XTREAM && j->user ? j->user : "");
+        snprintf(A.src_pass, sizeof(A.src_pass), "%s", j->save_kind == SRC_XTREAM && j->pass ? j->pass : "");
+        if (j->save_src) {
+            save_last_source(j->save_kind, j->save_src, A.src_user, A.src_pass);
+            saved_add(j->save_kind, j->save_src, A.src_user, A.src_pass);
+        }
         A.search[0] = 0;
         A.ge_sel = 0;
         A.ge_scroll = 0;
@@ -626,8 +846,64 @@ static void finish_load(void) {
         message("Couldn't load the playlist", j->err[0] ? j->err : "Unknown error.");
     }
     free(j->src);
+    free(j->user);
+    free(j->pass);
     free(j->save_src);
     free(j);
+}
+
+/* ------------------------------------------------------------------ */
+/* deleting playlists                                                  */
+/* ------------------------------------------------------------------ */
+static void unload_current(void) {
+    if (A.scr == SCR_PLAYING) player_close();
+    if (A.have_pl) m3u_free(&A.pl);
+    A.have_pl = 0;
+    A.src[0] = A.src_user[0] = A.src_pass[0] = 0;
+    A.view_count = 0;
+    A.search[0] = 0;
+}
+
+static void delete_saved(int i) {
+    if (i < 0 || i >= A.saved_count) return;
+    SavedPl s = A.saved[i];
+    if (s.kind == SRC_FILE && is_our_file(s.src)) plat_remove(s.src);
+    if (A.have_pl && (int)A.src_kind == s.kind && !strcmp(A.src, s.src) && !strcmp(A.src_user, s.user)) unload_current();
+    if ((int)A.saved_kind == s.kind && !strcmp(A.saved_src, s.src) && !strcmp(A.saved_user, s.user)) clear_last_source();
+    memmove(&A.saved[i], &A.saved[i + 1], (size_t)(A.saved_count - i - 1) * sizeof(SavedPl));
+    A.saved_count--;
+    saved_write();
+    if (A.pls_sel >= A.saved_count) A.pls_sel = A.saved_count ? A.saved_count - 1 : 0;
+    toast("Playlist deleted");
+}
+
+static void remove_pasted_cb(void *ud, const char *name, int is_dir, uint64_t size) {
+    (void)ud; (void)size;
+    if (is_dir || strncmp(name, "pasted", 6) != 0) return;
+    char p[600];
+    settings_path(p, sizeof(p), name);
+    plat_remove(p);
+}
+
+static void delete_all_saved(void) {
+    unload_current();
+    A.saved_count = 0;
+    A.pls_sel = 0;
+    saved_write();
+    clear_last_source();
+    plat_list_dir(plat_data_dir(), remove_pasted_cb, NULL);
+    while (A.fav_count) fav_remove(A.fav_count - 1);
+    fav_save();
+    A.xt_server[0] = A.xt_user[0] = A.xt_pass[0] = 0;
+    toast("All playlists, logins and favourites deleted");
+}
+
+static void ask_confirm(int action, int arg, const char *title, const char *body) {
+    A.confirm = action;
+    A.confirm_arg = arg;
+    snprintf(A.confirm_title, sizeof(A.confirm_title), "%s", title);
+    snprintf(A.confirm_body, sizeof(A.confirm_body), "%s", body);
+    A.dirty = 1;
 }
 
 /* ------------------------------------------------------------------ */
@@ -767,8 +1043,13 @@ static void stop_playing(void) {
 /* ime                                                                 */
 /* ------------------------------------------------------------------ */
 static void open_ime(int purpose) {
-    const char *title = purpose == IME_SEARCH ? "Search channels" : "Playlist link";
-    const char *init = purpose == IME_SEARCH ? A.search : "http://";
+    const char *title = "Playlist link", *init = "http://";
+    switch (purpose) {
+    case IME_SEARCH: title = "Search channels"; init = A.search; break;
+    case IME_XT_SERVER: title = "Server address (e.g. http://example.com:8080)"; init = A.xt_server[0] ? A.xt_server : "http://"; break;
+    case IME_XT_USER: title = "Username"; init = A.xt_user; break;
+    case IME_XT_PASS: title = "Password"; init = A.xt_pass; break;
+    }
     if (plat_ime_open(title, init)) A.ime = purpose;
     else message("Keyboard unavailable", "The on-screen keyboard couldn't be opened. Use the phone option instead.");
 }
@@ -783,6 +1064,13 @@ static void poll_ime(void) {
     A.dirty = 1;
     if (r < 0) return;
     str_trim_inplace(out);
+    if (purpose == IME_XT_SERVER || purpose == IME_XT_USER || purpose == IME_XT_PASS) {
+        if (purpose == IME_XT_SERVER) { snprintf(A.xt_server, sizeof(A.xt_server), "%s", strcmp(out, "http://") ? out : ""); }
+        if (purpose == IME_XT_USER) snprintf(A.xt_user, sizeof(A.xt_user), "%s", out);
+        if (purpose == IME_XT_PASS) snprintf(A.xt_pass, sizeof(A.xt_pass), "%s", out);
+        if (out[0] && A.xt_sel < 3) A.xt_sel++;
+        return;
+    }
     if (purpose == IME_URL) {
         if (*out && strcmp(out, "http://") != 0) handle_user_input(out);
     } else {
@@ -876,12 +1164,14 @@ static void draw_message(void) {
 /* screens                                                             */
 /* ------------------------------------------------------------------ */
 typedef struct { const char *title, *desc; int action; } HomeItem;
-enum { HA_PHONE, HA_USB, HA_TYPE, HA_CHANNELS, HA_RELOAD };
+enum { HA_PHONE, HA_USB, HA_TYPE, HA_CHANNELS, HA_RELOAD, HA_PLAYLISTS, HA_XTREAM };
 
 static int home_items(HomeItem *it) {
     int n = 0;
     if (A.have_pl) it[n++] = (HomeItem){"Back to my channels", NULL, HA_CHANNELS};
     else if (A.saved_kind != SRC_NONE) it[n++] = (HomeItem){"Open my last playlist", NULL, HA_RELOAD};
+    it[n++] = (HomeItem){"My playlists", NULL, HA_PLAYLISTS};
+    it[n++] = (HomeItem){"Log in with Xtream Codes", "Enter the server, username and password from your provider.", HA_XTREAM};
     it[n++] = (HomeItem){"Send a link from my phone", "Scan a QR code with your phone, paste your link, tap Send.", HA_PHONE};
     it[n++] = (HomeItem){"Open a playlist from USB", "Reads .m3u and .m3u8 files from a USB drive.", HA_USB};
     it[n++] = (HomeItem){"Type a link", "Use the PS4 on-screen keyboard.", HA_TYPE};
@@ -890,36 +1180,41 @@ static int home_items(HomeItem *it) {
 
 static void draw_home(void) {
     draw_background();
-    Font *fbig = font_get(1, 84), *fsub = font_get(0, 36);
-    draw_text(C, fbig, 140, 110, C_TEXT, "IPTV Player", 0);
-    draw_text(C, fsub, 144, 220, C_TEXT2, "Watch your M3U / M3U8 playlists on PS4", 0);
+    Font *fbig = font_get(1, 72), *fsub = font_get(0, 32);
+    draw_text(C, fbig, 140, 80, C_TEXT, "IPTV Player", 0);
+    draw_text(C, fsub, 144, 176, C_TEXT2, "Watch your M3U / M3U8 playlists and Xtream logins on PS4", 0);
 
-    HomeItem it[6];
+    HomeItem it[8];
     int n = home_items(it);
     if (A.home_sel >= n) A.home_sel = n - 1;
-    Font *ft = font_get(1, 44), *fd = font_get(0, 30);
-    int y = 330;
+    Font *ft = font_get(1, 38), *fd = font_get(0, 27);
+    int y = 250, ih = 112, gap = 14;
     for (int i = 0; i < n; i++) {
         int sel = i == A.home_sel;
-        int h = 140;
-        gfx_fill_round_rect(C, 140, y, 1100, h, 26, sel ? C_ACCENT : C_PANEL);
-        if (!sel) gfx_stroke_round_rect(C, 140, y, 1100, h, 26, 2, RGBA(255, 255, 255, 18));
+        gfx_fill_round_rect(C, 140, y, 1100, ih, 24, sel ? C_ACCENT : C_PANEL);
+        if (!sel) gfx_stroke_round_rect(C, 140, y, 1100, ih, 24, 2, RGBA(255, 255, 255, 18));
         const char *desc = it[i].desc;
         char tmp[300];
         if (it[i].action == HA_CHANNELS) {
             snprintf(tmp, sizeof(tmp), "%d channels loaded", A.pl.count);
             desc = tmp;
         } else if (it[i].action == HA_RELOAD) {
-            snprintf(tmp, sizeof(tmp), "%s", A.saved_src);
+            char nm[200];
+            make_saved_name(A.saved_kind, A.saved_src, A.saved_user, nm, sizeof(nm));
+            snprintf(tmp, sizeof(tmp), "%s", nm);
+            desc = tmp;
+        } else if (it[i].action == HA_PLAYLISTS) {
+            if (A.saved_count) snprintf(tmp, sizeof(tmp), "%d saved. Open or delete them.", A.saved_count);
+            else snprintf(tmp, sizeof(tmp), "Playlists and logins you open are saved here.");
             desc = tmp;
         }
-        draw_text(C, ft, 190, y + 26, RGB(255, 255, 255), it[i].title, 1000);
-        draw_text(C, fd, 192, y + 86, sel ? RGB(0xDD, 0xE8, 0xFF) : C_TEXT2, desc, 1000);
-        y += h + 24;
+        draw_text(C, ft, 186, y + 18, RGB(255, 255, 255), it[i].title, 1000);
+        draw_text(C, fd, 188, y + 70, sel ? RGB(0xDD, 0xE8, 0xFF) : C_TEXT2, desc, 1000);
+        y += ih + gap;
     }
 
     /* phone address card on the right */
-    int px = 1320, py = 330, pw = 460;
+    int px = 1320, py = 250, pw = 460;
     gfx_fill_round_rect(C, px, py, pw, 300, 26, C_PANEL);
     Font *fh = font_get(1, 32), *fp = font_get(0, 28);
     draw_text(C, fh, px + 36, py + 34, C_TEXT, "Phone link", 0);
@@ -1025,6 +1320,120 @@ static void draw_usb(void) {
     }
     Hint h[] = {{SYM_X, C_BTN_X, "Open"}, {SYM_T, C_BTN_T, "Look again"}, {SYM_O, C_BTN_O, "Back"}};
     draw_hints(h, 3, 1000);
+}
+
+static const char *kind_label(int k) {
+    return k == SRC_XTREAM ? "Xtream login" : k == SRC_FILE ? "File" : "Link";
+}
+
+static void draw_playlists(void) {
+    draw_background();
+    draw_topbar("My playlists", NULL);
+    if (A.saved_count == 0) {
+        draw_text_wrapped(C, font_get(0, 38), 160, 260, 1600, C_TEXT2,
+                          "No saved playlists yet.\n\nEvery playlist link, USB file or Xtream login you open is saved here, "
+                          "so you can switch between them or delete them.", 10);
+        Hint h[] = {{SYM_O, C_BTN_O, "Back"}};
+        draw_hints(h, 1, 1000);
+        return;
+    }
+    Font *fn = font_get(1, 36), *fs = font_get(0, 27), *ftag = font_get(1, 24);
+    int rows = 7, rh = 104;
+    int top = A.pls_sel - rows / 2;
+    if (top > A.saved_count - rows) top = A.saved_count - rows;
+    if (top < 0) top = 0;
+    for (int i = top; i < A.saved_count && i < top + rows; i++) {
+        SavedPl *s = &A.saved[i];
+        int y = 160 + (i - top) * (rh + 10);
+        int sel = i == A.pls_sel;
+        gfx_fill_round_rect(C, 80, y, SCREEN_W - 160, rh, 20, sel ? C_ACCENT : C_PANEL);
+        draw_text(C, fn, 120, y + 14, RGB(255, 255, 255), s->name, 1200);
+        char sub_t[1200];
+        if (s->kind == SRC_XTREAM) snprintf(sub_t, sizeof(sub_t), "%s  \xC2\xB7  %s  \xC2\xB7  user %s", kind_label(s->kind), s->src, s->user);
+        else {
+            char shown[1024];
+            snprintf(shown, sizeof(shown), "%s", s->src);
+            shown[strcspn(shown, "?")] = 0; /* don't show passwords in query strings */
+            snprintf(sub_t, sizeof(sub_t), "%s  \xC2\xB7  %s", kind_label(s->kind), shown);
+        }
+        draw_text(C, fs, 122, y + 62, sel ? RGB(0xDD, 0xE8, 0xFF) : C_TEXT2, sub_t, 1400);
+        int open_now = A.have_pl && (int)A.src_kind == s->kind && !strcmp(A.src, s->src) && !strcmp(A.src_user, s->user);
+        if (open_now) {
+            const char *tag = "OPEN NOW";
+            int tw = text_width(ftag, tag) + 32;
+            gfx_fill_round_rect(C, SCREEN_W - 120 - tw, y + 32, tw, 40, 20, sel ? RGBA(255, 255, 255, 60) : RGBA(0x3D, 0xD6, 0x8C, 50));
+            draw_text(C, ftag, SCREEN_W - 120 - tw + 16, y + 39, sel ? RGB(255, 255, 255) : C_GOOD, tag, 0);
+        }
+    }
+    Hint h[] = {{SYM_X, C_BTN_X, "Open"}, {SYM_S, C_BTN_S, "Delete"}, {SYM_T, C_BTN_T, "Delete everything"}, {SYM_O, C_BTN_O, "Back"}};
+    draw_hints(h, 4, 1000);
+}
+
+static void draw_xtream(void) {
+    draw_background();
+    draw_topbar("Log in with Xtream Codes", NULL);
+    const char *labels[3] = {"Server address", "Username", "Password"};
+    const char *vals[3] = {A.xt_server, A.xt_user, A.xt_pass};
+    Font *fl = font_get(0, 28), *fv = font_get(0, 38);
+    int x = 120, w = 1040, y = 170;
+    for (int i = 0; i < 3; i++) {
+        int sel = A.xt_sel == i;
+        draw_text(C, fl, x + 6, y, sel ? C_TEXT : C_TEXT2, labels[i], 0);
+        gfx_fill_round_rect(C, x, y + 44, w, 92, 18, C_PANEL);
+        if (sel) gfx_stroke_round_rect(C, x, y + 44, w, 92, 18, 4, C_ACCENT);
+        else gfx_stroke_round_rect(C, x, y + 44, w, 92, 18, 2, RGBA(255, 255, 255, 25));
+        char shown[600];
+        uint32_t col = C_TEXT;
+        if (!vals[i][0]) {
+            snprintf(shown, sizeof(shown), i == 0 ? "e.g. http://example.com:8080" : "Press " SYM_X " to type");
+            col = C_TEXT3;
+        } else if (i == 2 && !sel) {
+            size_t n = strlen(vals[i]);
+            shown[0] = 0;
+            for (size_t k = 0; k < n && k < 40; k++) strcat(shown, "\xE2\x80\xA2"); /* bullets */
+        } else {
+            snprintf(shown, sizeof(shown), "%s", vals[i]);
+        }
+        draw_text(C, fv, x + 30, y + 66, col, shown, w - 60);
+        y += 170;
+    }
+    int ready = A.xt_server[0] && A.xt_user[0] && A.xt_pass[0];
+    int sel = A.xt_sel == 3;
+    gfx_fill_round_rect(C, x, y + 10, w, 100, 50, sel ? C_ACCENT : (ready ? C_ACCENT_DIM : C_PANEL));
+    draw_text_centered(C, font_get(1, 40), x + w / 2, y + 36, ready || sel ? RGB(255, 255, 255) : C_TEXT3,
+                       "Log in and load channels", 0);
+
+    /* phone shortcut */
+    int px = 1260, py = 170, pw = 540;
+    gfx_fill_round_rect(C, px, py, pw, 720, 26, C_PANEL);
+    draw_text(C, font_get(1, 34), px + 40, py + 36, C_TEXT, "Easier on your phone", 0);
+    draw_text_wrapped(C, font_get(0, 28), px + 40, py + 96, pw - 80, C_TEXT2,
+                      "Scan this, then fill in the Xtream Codes login form at the bottom of the page.", 6);
+    if (A.qr_ok) draw_qr(px + (pw - 340) / 2, py + 240, 340);
+    if (A.phone_url[0]) draw_text_centered(C, font_get(1, 30), px + pw / 2, py + 610, C_GOOD, A.phone_url, pw - 60);
+
+    Hint h[] = {{SYM_X, C_BTN_X, A.xt_sel < 3 ? "Type" : "Log in"}, {SYM_O, C_BTN_O, "Back"}};
+    draw_hints(h, 2, 1000);
+}
+
+static void draw_confirm(void) {
+    if (!A.confirm) return;
+    gfx_fill_rect(C, 0, 0, SCREEN_W, SCREEN_H, RGBA(0, 0, 0, 170));
+    int w = 1100;
+    Font *ft = font_get(1, 46), *fb = font_get(0, 34);
+    int bh = draw_text_wrapped(NULL, fb, 0, 0, w - 120, 0, A.confirm_body, 10);
+    int h = 120 + 70 + bh + 130;
+    int x = (SCREEN_W - w) / 2, y = (SCREEN_H - h) / 2;
+    gfx_fill_round_rect(C, x, y, w, h, 28, C_PANEL);
+    gfx_stroke_round_rect(C, x, y, w, h, 28, 2, RGBA(255, 255, 255, 30));
+    draw_text(C, ft, x + 60, y + 56, C_TEXT, A.confirm_title, w - 120);
+    draw_text_wrapped(C, fb, x + 60, y + 140, w - 120, C_TEXT2, A.confirm_body, 10);
+    int by = y + h - 100;
+    Font *fbtn = font_get(1, 34);
+    gfx_fill_round_rect(C, x + w / 2 - 300, by, 280, 70, 35, RGB(0xD9, 0x45, 0x45));
+    draw_text_centered(C, fbtn, x + w / 2 - 160, by + 14, RGB(255, 255, 255), SYM_X "  Delete", 0);
+    gfx_fill_round_rect(C, x + w / 2 + 20, by, 280, 70, 35, C_PANEL_HI);
+    draw_text_centered(C, fbtn, x + w / 2 + 160, by + 14, C_TEXT, SYM_O "  Cancel", 0);
 }
 
 static void draw_loading(void) {
@@ -1243,7 +1652,7 @@ static void open_phone_screen(void) {
 }
 
 static void handle_home(uint32_t p) {
-    HomeItem it[6];
+    HomeItem it[8];
     int n = home_items(it);
     if (p & BTN_UP) move_list(&A.home_sel, n, -1);
     if (p & BTN_DOWN) move_list(&A.home_sel, n, 1);
@@ -1254,8 +1663,46 @@ static void handle_home(uint32_t p) {
         case HA_USB: usb_scan(); A.scr = SCR_USB; break;
         case HA_TYPE: open_ime(IME_URL); break;
         case HA_CHANNELS: A.scr = SCR_CHANNELS; break;
-        case HA_RELOAD: start_load(A.saved_kind, A.saved_src); break;
+        case HA_RELOAD: start_load_ex(A.saved_kind, A.saved_src, A.saved_user, A.saved_pass); break;
+        case HA_PLAYLISTS: A.scr = SCR_PLAYLISTS; A.pls_sel = 0; break;
+        case HA_XTREAM: A.scr = SCR_XTREAM; A.xt_sel = A.xt_server[0] ? (A.xt_user[0] ? (A.xt_pass[0] ? 3 : 2) : 1) : 0; break;
         }
+    }
+}
+
+static void handle_playlists(uint32_t p) {
+    if (p & BTN_CIRCLE) { A.scr = SCR_HOME; return; }
+    if (!A.saved_count) return;
+    if (p & BTN_UP) move_list(&A.pls_sel, A.saved_count, -1);
+    if (p & BTN_DOWN) move_list(&A.pls_sel, A.saved_count, 1);
+    SavedPl *s = &A.saved[A.pls_sel];
+    if (p & BTN_CROSS) {
+        if (s->kind == SRC_XTREAM) start_xtream(s->src, s->user, s->pass);
+        else start_load_ex((SrcKind)s->kind, s->src, "", "");
+    }
+    if (p & BTN_SQUARE) {
+        char body[600];
+        snprintf(body, sizeof(body), "\"%s\" will be removed from the PS4%s.", s->name,
+                 s->kind == SRC_XTREAM ? ", including its saved username and password" : "");
+        ask_confirm(CONF_DEL_ONE, A.pls_sel, "Delete this playlist?", body);
+    }
+    if (p & BTN_TRIANGLE)
+        ask_confirm(CONF_DEL_ALL, 0, "Delete everything?",
+                    "All saved playlists, Xtream logins, pasted playlists and favourites will be removed from the PS4. "
+                    "This can't be undone.");
+}
+
+static void handle_xtream(uint32_t p) {
+    if (p & BTN_CIRCLE) { A.scr = SCR_HOME; return; }
+    if (p & BTN_UP) move_list(&A.xt_sel, 4, -1);
+    if (p & BTN_DOWN) move_list(&A.xt_sel, 4, 1);
+    if (p & BTN_CROSS) {
+        if (A.xt_sel == 0) open_ime(IME_XT_SERVER);
+        else if (A.xt_sel == 1) open_ime(IME_XT_USER);
+        else if (A.xt_sel == 2) open_ime(IME_XT_PASS);
+        else if (!A.xt_server[0] || !A.xt_user[0] || !A.xt_pass[0])
+            toast("Fill in the server, username and password first");
+        else start_xtream(A.xt_server, A.xt_user, A.xt_pass);
     }
 }
 
@@ -1332,6 +1779,7 @@ int app_init(void) {
     yuv_init(3);
     plat_mkdir(plat_data_dir());
     load_last_source();
+    saved_read();
     fav_load();
     A.now = plat_now_ms();
     A.port = httpd_start();
@@ -1345,7 +1793,7 @@ int app_init(void) {
     A.dirty = 1;
     /* Pick up where the user left off, unless that crashed last time */
     int crashed = check_previous_crash();
-    if (!crashed && A.saved_kind != SRC_NONE) start_load(A.saved_kind, A.saved_src);
+    if (!crashed && A.saved_kind != SRC_NONE) start_load_ex(A.saved_kind, A.saved_src, A.saved_user, A.saved_pass);
     return 1;
 }
 
@@ -1393,6 +1841,15 @@ void app_frame(void) {
         if (p & (BTN_CROSS | BTN_CIRCLE)) { A.msg_open = 0; A.dirty = 1; }
         p = 0;
     }
+    if (A.confirm) {
+        if (p & BTN_CROSS) {
+            if (A.confirm == CONF_DEL_ONE) delete_saved(A.confirm_arg);
+            else if (A.confirm == CONF_DEL_ALL) delete_all_saved();
+            A.confirm = CONF_NONE;
+        } else if (p & BTN_CIRCLE) A.confirm = CONF_NONE;
+        A.dirty = 1;
+        p = 0;
+    }
 
     switch (A.scr) {
     case SCR_HOME: handle_home(p); break;
@@ -1413,6 +1870,8 @@ void app_frame(void) {
         break;
     case SCR_CHANNELS: if (A.have_pl) handle_channels(p); else A.scr = SCR_HOME; break;
     case SCR_PLAYING: handle_playing(p); break;
+    case SCR_PLAYLISTS: handle_playlists(p); break;
+    case SCR_XTREAM: handle_xtream(p); break;
     }
 
     /* animation / video need continuous redraws; timed overlays need one redraw when they expire */
@@ -1467,8 +1926,11 @@ void app_frame(void) {
     case SCR_LOADING: draw_loading(); break;
     case SCR_CHANNELS: if (A.have_pl) draw_channels(); else draw_home(); break;
     case SCR_PLAYING: draw_playing(); break;
+    case SCR_PLAYLISTS: draw_playlists(); break;
+    case SCR_XTREAM: draw_xtream(); break;
     }
     draw_toast();
+    draw_confirm();
     draw_message();
     toast_drawn = A.toast[0] && A.now <= A.toast_until;
     banner_drawn = A.scr == SCR_PLAYING && A.now < A.banner_until;
