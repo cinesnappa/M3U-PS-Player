@@ -6,6 +6,7 @@
 #include "../src/platform.h"
 #include "../src/util.h"
 #include "../src/yuv.h"
+#include "../src/xtream.h"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -175,6 +176,39 @@ static void unit_tests(void) {
     build_try_list("http://a/movie/x.ts?k=2");
     CHECK(try_url_at(1) && !strcmp(try_url_at(1), "http://a/movie/x.m3u8?k=2"));
 
+    /* xtream */
+    XtreamLogin xl;
+    CHECK(xtream_from_url("https://gloriouss.live/get.php?username=ab%40c&password=p1&type=m3u_plus&output=ts", &xl));
+    CHECK(!strcmp(xl.base, "https://gloriouss.live/") && !strcmp(xl.user, "ab@c") && !strcmp(xl.pass, "p1"));
+    CHECK(xtream_from_url("http://h:8080/sub/player_api.php?username=u&password=p", &xl) && !strcmp(xl.base, "http://h:8080/sub/"));
+    CHECK(!xtream_from_url("http://h/list.m3u?username=u&password=p", &xl));
+    CHECK(!xtream_from_url("http://h/get.php?username=u", &xl));
+    xtream_from_url("http://h:80/get.php?username=u&password=p", &xl);
+    char au[512];
+    xtream_api_url(&xl, "get_live_streams", au, sizeof(au));
+    CHECK(!strcmp(au, "http://h:80/player_api.php?username=u&password=p&action=get_live_streams"));
+    const char *cj = "[{\"category_id\":\"7\",\"category_name\":\"UK | Sports\",\"parent_id\":0},{\"category_id\":\"9\",\"category_name\":\"Shqip \\u00cb\"}]";
+    const char *sj = " [ {\"num\":1,\"name\":\"Sky Sports \\\"Main\\\" Event\",\"stream_type\":\"live\",\"stream_id\":101,"
+                     "\"stream_icon\":\"http:\\/\\/logo\\/a.png\",\"epg_channel_id\":null,\"category_id\":\"7\",\"tv_archive\":0,"
+                     "\"category_ids\":[7],\"extra\":{\"a\":[1,2]}},"
+                     "{\"name\":\"Top Channel\",\"stream_id\":\"202\",\"category_id\":\"9\"},"
+                     "{\"name\":\"No Cat\",\"stream_id\":303,\"category_id\":null} ]";
+    size_t ml = 0; int mc = 0;
+    char *m3 = xtream_to_m3u(&xl, cj, strlen(cj), sj, strlen(sj), &ml, &mc);
+    CHECK(mc == 3);
+    Playlist xp;
+    CHECK(m3 && m3u_parse(&xp, m3, ml, NULL) == M3U_OK && xp.count == 3);
+    if (xp.count == 3) {
+        CHECK(!strcmp(pl_str(&xp, xp.ch[0].name), "Sky Sports \"Main\" Event"));
+        CHECK(!strcmp(pl_str(&xp, xp.ch[0].url), "http://h:80/live/u/p/101.ts"));
+        CHECK(!strcmp(pl_str(&xp, xp.ch[0].logo), "http://logo/a.png"));
+        CHECK(!strcmp(pl_str(&xp, xp.groups[xp.ch[0].group].name), "UK | Sports"));
+        CHECK(!strcmp(pl_str(&xp, xp.groups[xp.ch[1].group].name), "Shqip \xC3\x8B"));
+        CHECK(!strcmp(pl_str(&xp, xp.groups[xp.ch[2].group].name), "Other"));
+    }
+    m3u_free(&xp);
+    free(m3);
+
     /* utf16 round trip */
     uint16_t w[64];
     char back[128];
@@ -225,6 +259,13 @@ int main(void) {
     write_file("/tmp/ps4iptv-test/web/list.m3u", pl.data);
     write_file("/tmp/ps4iptv-test/usb0/IPTV/my channels.m3u8", pl.data);
     write_file("/tmp/ps4iptv-test/usb0/backup.m3u", pl.data);
+    write_file("/tmp/ps4iptv-test/web/player_api.php_username_u_password_p_action_get_live_categories",
+               "[{\"category_id\":\"1\",\"category_name\":\"UK Entertainment\"},{\"category_id\":\"2\",\"category_name\":\"Albania\"}]");
+    write_file("/tmp/ps4iptv-test/web/player_api.php_username_u_password_p_action_get_live_streams",
+               "[{\"name\":\"BBC One HD\",\"stream_id\":11,\"category_id\":\"1\"},"
+               "{\"name\":\"ITV1 HD\",\"stream_id\":12,\"category_id\":\"1\"},"
+               "{\"name\":\"Top Channel\",\"stream_id\":21,\"category_id\":\"2\"},"
+               "{\"name\":\"Klan Kosova\",\"stream_id\":22,\"category_id\":\"2\"}]");
     write_file("/tmp/ps4iptv-test/web/stream.m3u8", "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nlow.m3u8\n");
     buf_free(&pl);
 
@@ -304,6 +345,12 @@ int main(void) {
     wait_loaded();
     snap("17_error_message");
     press(BTN_CROSS);
+
+    /* provider refuses get.php: falls back to the account login */
+    press(BTN_CIRCLE);
+    phone_send(httpd_port(), "http://test/get.php?username=u&password=p&type=m3u_plus&output=ts");
+    wait_loaded();
+    snap("19_xtream_fallback");
 
     /* restart after a crash while downloading: report it, don't auto-load */
     write_file("/tmp/ps4iptv-test/phase.txt", "download|http://example.com/get.php?type=m3u_plus");

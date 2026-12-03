@@ -74,6 +74,12 @@ int plat_http_get(const char *url, char **out, size_t *outlen, char *err, size_t
     if (host_http_root && strncmp(url, pfx, strlen(pfx)) == 0) {
         char p[1024];
         snprintf(p, sizeof(p), "%s/%s", host_http_root, url + strlen(pfx));
+        /* "file?a=1&b=2" -> "file_a_1_b_2" if that exists, else "file" */
+        char alt[1024];
+        snprintf(alt, sizeof(alt), "%s", p);
+        for (char *c = alt + strlen(host_http_root); *c; c++) if (*c == '?' || *c == '&' || *c == '=') *c = '_';
+        FILE *probe = fopen(alt, "rb");
+        if (probe) { fclose(probe); snprintf(p, sizeof(p), "%s", alt); }
         char *q = strchr(p + strlen(host_http_root), '?');
         if (q) *q = 0;
         if (read_whole_file(p, out, outlen, HTTP_GET_MAX)) {

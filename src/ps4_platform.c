@@ -242,16 +242,18 @@ static const char *net_error_text(unsigned code) {
     return "Couldn't reach the server.";
 }
 
-static int http_get_once(const char *url, char **out, size_t *outlen, char *err, size_t errlen, int *conn_failed) {
+static int http_get_once(const char *url, const char *ua, char **out, size_t *outlen, char *err, size_t errlen,
+                         int *conn_failed, int *status_out) {
     int ret = 0, tpl = -1, conn = -1, req = -1;
     *conn_failed = 0;
+    *status_out = 0;
     unsigned char *chunk = NULL;
     Buf b = {0};
     if (g_http_ctx < 0) {
         snprintf(err, errlen, "The PS4 network library didn't start. Restart the app and try again.");
         return 0;
     }
-    tpl = sceHttpCreateTemplate(g_http_ctx, "VLC/3.0.20 LibVLC/3.0.20", ORBIS_HTTP_VERSION_1_1, 1);
+    tpl = sceHttpCreateTemplate(g_http_ctx, ua, ORBIS_HTTP_VERSION_1_1, 1);
     if (tpl < 0) { snprintf(err, errlen, "Network error (0x%08X).", (unsigned)tpl); goto done; }
     sceHttpsSetSslCallback(tpl, skip_ssl_check, NULL);
     sceHttpSetConnectTimeOut(tpl, 20 * 1000000);
@@ -275,12 +277,18 @@ static int http_get_once(const char *url, char **out, size_t *outlen, char *err,
     }
     int32_t status = 0;
     sceHttpGetStatusCode(req, &status);
+    *status_out = status;
     if (status == 401 || status == 403) {
         snprintf(err, errlen, "The server refused access (error %d). The link may be wrong or your subscription "
                               "may have ended.", (int)status);
         goto done;
     }
     if (status == 404) { snprintf(err, errlen, "Nothing was found at that link (error 404)."); goto done; }
+    if (status == 884) {
+        snprintf(err, errlen, "The IPTV server refused the request (code 884). Providers send this when they "
+                              "don't recognise the app, or when downloading the playlist is switched off.");
+        goto done;
+    }
     if (status < 200 || status >= 300) { snprintf(err, errlen, "The server answered with error %d.", (int)status); goto done; }
 
     const int CHUNK = 65536;
@@ -312,23 +320,50 @@ done:
     return ret;
 }
 
+/* Apps the request can introduce itself as. Some IPTV servers only answer
+ * the apps they recognise (code 884 / 403). The one that worked is reused. */
+static const char *const g_uas[] = {
+    "VLC/3.0.20 LibVLC/3.0.20",
+    "IPTVSmartersPlayer",
+    "TiviMate/5.1.6 (Android 11)",
+    "okhttp/4.12.0",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+};
+#define N_UAS ((int)(sizeof(g_uas) / sizeof(g_uas[0])))
+static int g_ua_ok;
+
+static int refused_status(int s) { return s == 884 || s == 401 || s == 403 || s == 405 || s == 406 || s == 451 || s == 400; }
+
+static int http_get_ua_cycle(const char *url, char **out, size_t *outlen, char *err, size_t errlen, int *conn_failed) {
+    int status = 0, r = 0;
+    char first_err[512] = "";
+    for (int k = 0; k < N_UAS; k++) {
+        int ui = (g_ua_ok + k) % N_UAS;
+        r = http_get_once(url, g_uas[ui], out, outlen, err, errlen, conn_failed, &status);
+        if (r != 0) { g_ua_ok = ui; return r; }
+        if (k == 0) snprintf(first_err, sizeof(first_err), "%s", err);
+        if (*conn_failed || !refused_status(status)) break;
+    }
+    if (first_err[0]) snprintf(err, errlen, "%s", first_err);
+    return r;
+}
+
 /* Try the link; if an https link can't connect, try plain http too
  * (many IPTV servers only answer on http). */
 int plat_http_get(const char *url, char **out, size_t *outlen, char *err, size_t errlen) {
     int conn_failed = 0;
-    int r = http_get_once(url, out, outlen, err, errlen, &conn_failed);
+    int r = http_get_ua_cycle(url, out, outlen, err, errlen, &conn_failed);
     if (r != 0 || !conn_failed || strncasecmp(url, "https://", 8) != 0) return r;
     size_t n = strlen(url) + 1;
     char *alt = (char *)malloc(n);
     if (!alt) return 0;
     snprintf(alt, n, "http://%s", url + 8);
     char err2[512];
-    r = http_get_once(alt, out, outlen, err2, sizeof(err2), &conn_failed);
+    r = http_get_ua_cycle(alt, out, outlen, err2, sizeof(err2), &conn_failed);
     free(alt);
     if (r == 0) {
         size_t l = strlen(err);
-        snprintf(err + l, errlen - l, "\n\nPlain http:// didn't work either. Check the link opens in a browser "
-                                      "on a device on the same Wi-Fi.");
+        snprintf(err + l, errlen - l, "\n\nPlain http:// didn't work either: %s", err2);
     }
     return r;
 }

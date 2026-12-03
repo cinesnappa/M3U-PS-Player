@@ -5,6 +5,7 @@
 #include "platform.h"
 #include "qrcodegen.h"
 #include "util.h"
+#include "xtream.h"
 #include "yuv.h"
 
 #include <math.h>
@@ -416,6 +417,44 @@ static void ge_label(const GroupEntry *g, char *out, size_t n, int *count) {
 /* ------------------------------------------------------------------ */
 /* loading                                                             */
 /* ------------------------------------------------------------------ */
+/* Log in to an Xtream-style account and build the channel list ourselves.
+ * Used when the provider won't hand out the M3U file. */
+static int try_xtream(LoadJob *j, char **text, size_t *len) {
+    XtreamLogin x;
+    if (!xtream_from_url(j->src, &x)) return 0;
+    char url[2048], err[512] = "";
+    char *cats = NULL, *streams = NULL;
+    size_t cl = 0, sl = 0;
+    xtream_api_url(&x, "get_live_categories", url, sizeof(url));
+    phase_set("download", "xtream categories");
+    if (plat_http_get(url, &cats, &cl, err, sizeof(err)) != 1) { cats = NULL; cl = 0; }
+    xtream_api_url(&x, "get_live_streams", url, sizeof(url));
+    phase_set("download", "xtream channels");
+    int r = plat_http_get(url, &streams, &sl, err, sizeof(err));
+    phase_clear();
+    if (r != 1) {
+        size_t l = strlen(j->err);
+        snprintf(j->err + l, sizeof(j->err) - l, "\n\nLogging in to the account directly didn't work either: %s", err);
+        free(cats);
+        return 0;
+    }
+    int count = 0;
+    phase_set("read", "xtream channel list");
+    char *m3u = xtream_to_m3u(&x, cats, cl, streams, sl, len, &count);
+    phase_clear();
+    free(cats);
+    free(streams);
+    if (!m3u || count == 0) {
+        free(m3u);
+        size_t l = strlen(j->err);
+        snprintf(j->err + l, sizeof(j->err) - l,
+                 "\n\nThe account login worked but no channels came back. Check your subscription is active.");
+        return 0;
+    }
+    *text = m3u;
+    return 1;
+}
+
 static void *load_main(void *arg) {
     LoadJob *j = (LoadJob *)arg;
     char *text = NULL;
@@ -444,7 +483,7 @@ static void *load_main(void *arg) {
             j->save_src = str_dup(j->src);
             return NULL;
         }
-        if (r != 1) return NULL;
+        if (r != 1 && !try_xtream(j, &text, &len)) return NULL;
         base = j->src;
         j->save_kind = SRC_URL;
         j->save_src = str_dup(j->src);
@@ -482,6 +521,9 @@ static void *load_main(void *arg) {
         else snprintf(j->err, sizeof(j->err),
                       "This file is a single video stream, not a list of channels. "
                       "Send its web link instead.");
+    } else if (rc == M3U_EMPTY && j->kind == SRC_URL && (free(text), text = NULL, try_xtream(j, &text, &len)) &&
+               m3u_parse(&j->pl, text, len, NULL) == M3U_OK) {
+        j->ok = 1;
     } else if (rc == M3U_EMPTY) {
         snprintf(j->err, sizeof(j->err),
                  "No channels were found. Check the link is a playlist (.m3u or .m3u8) "
