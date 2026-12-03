@@ -32,4 +32,8 @@ void  url_decode_inplace(char *s);       /* application/x-www-form-urlencoded */
 int   read_whole_file(const char *path, char **out, size_t *outlen, size_t maxlen);
 int   write_whole_file(const char *path, const void *data, size_t len);
 
+/* Start a thread with a generous stack (the PS4 default is only 64 KB). */
+#include <pthread.h>
+int   thread_start(pthread_t *t, void *(*fn)(void *), void *arg, size_t stack_bytes);
+
 #endif

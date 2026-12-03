@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "util.h"
 #include <orbis/AudioOut.h>
 #include <orbis/Sysmodule.h>
 #include <orbis/libkernel.h>
@@ -334,7 +335,7 @@ int player_open(const char *url) {
     pthread_mutex_unlock(&g_av_lock);
 
     g_audio_run = 1;
-    pthread_create(&g_audio_thr, NULL, audio_main, NULL);
+    thread_start(&g_audio_thr, audio_main, NULL, 512 * 1024);
     return 1;
 }
 

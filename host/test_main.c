@@ -292,7 +292,25 @@ int main(void) {
     snap("17_error_message");
     press(BTN_CROSS);
 
-    /* restart: should auto-load last playlist */
+    /* restart after a crash while downloading: report it, don't auto-load */
+    write_file("/tmp/ps4iptv-test/phase.txt", "download|http://example.com/get.php?type=m3u_plus");
+    app_init();
+    frames(5);
+    snap("18_crash_report");
+    {
+        char *ph = NULL; size_t pl2 = 0;
+        CHECK(read_whole_file("/tmp/ps4iptv-test/phase.txt", &ph, &pl2, 4096) && ph[0] == '|');
+        free(ph);
+    }
+    /* phase is cleared after a normal load */
+    press(BTN_CROSS);
+    phone_send(httpd_port(), "http://test/list.m3u");
+    wait_loaded();
+    {
+        char *ph = NULL; size_t pl2 = 0;
+        CHECK(read_whole_file("/tmp/ps4iptv-test/phase.txt", &ph, &pl2, 4096) && ph[0] == '|');
+        free(ph);
+    }
     printf("\n%s (%d failures)\n", fails ? "FAILED" : "ALL PASSED", fails);
     return fails ? 1 : 0;
 }

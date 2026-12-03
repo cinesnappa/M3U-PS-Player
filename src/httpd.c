@@ -148,7 +148,7 @@ static long content_length(const char *hdr, int hlen) {
 
 static void serve_client(int c) {
     Buf in = {0};
-    char tmp[16384];
+    static char tmp[16384]; /* only one client at a time */
     int hdr_len = -1;
     long need = -1;
     for (;;) {
@@ -203,7 +203,7 @@ int httpd_start(void) {
     }
     if (g_sock < 0) return 0;
     pthread_t t;
-    if (pthread_create(&t, NULL, server_main, NULL) != 0) return 0;
+    if (thread_start(&t, server_main, NULL, 1024 * 1024) != 0) return 0;
     pthread_detach(t);
     return g_port;
 }

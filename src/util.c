@@ -161,15 +161,19 @@ int read_whole_file(const char *path, char **out, size_t *outlen, size_t maxlen)
     FILE *f = fopen(path, "rb");
     if (!f) return 0;
     Buf b = {0};
-    char tmp[65536];
+    const size_t TMP = 65536;
+    char *tmp = (char *)malloc(TMP);
+    if (!tmp) { fclose(f); return 0; }
     size_t n;
-    while ((n = fread(tmp, 1, sizeof(tmp), f)) > 0) {
+    while ((n = fread(tmp, 1, TMP, f)) > 0) {
         if (b.len + n > maxlen || !buf_append(&b, tmp, n)) {
             fclose(f);
+            free(tmp);
             buf_free(&b);
             return 0;
         }
     }
+    free(tmp);
     fclose(f);
     if (!b.data) buf_append(&b, "", 0);
     *out = b.data;
@@ -183,4 +187,13 @@ int write_whole_file(const char *path, const void *data, size_t len) {
     size_t w = fwrite(data, 1, len, f);
     fclose(f);
     return w == len;
+}
+
+int thread_start(pthread_t *t, void *(*fn)(void *), void *arg, size_t stack_bytes) {
+    pthread_attr_t a;
+    if (pthread_attr_init(&a) != 0) return pthread_create(t, NULL, fn, arg);
+    pthread_attr_setstacksize(&a, stack_bytes);
+    int r = pthread_create(t, &a, fn, arg);
+    pthread_attr_destroy(&a);
+    return r;
 }

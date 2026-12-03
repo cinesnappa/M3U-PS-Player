@@ -228,6 +228,7 @@ static int skip_ssl_check(int id, unsigned int err, void *const certs[], int n, 
 
 int plat_http_get(const char *url, char **out, size_t *outlen, char *err, size_t errlen) {
     int ret = 0, tpl = -1, conn = -1, req = -1;
+    unsigned char *chunk = NULL;
     Buf b = {0};
     if (g_http_ctx < 0) {
         snprintf(err, errlen, "The PS4 network library didn't start. Restart the app and try again.");
@@ -265,10 +266,12 @@ int plat_http_get(const char *url, char **out, size_t *outlen, char *err, size_t
     if (status == 404) { snprintf(err, errlen, "Nothing was found at that link (error 404)."); goto done; }
     if (status < 200 || status >= 300) { snprintf(err, errlen, "The server answered with error %d.", (int)status); goto done; }
 
-    unsigned char chunk[65536];
+    const int CHUNK = 65536;
+    chunk = (unsigned char *)malloc(CHUNK);
+    if (!chunk) { snprintf(err, errlen, "Not enough memory."); goto done; }
     int first = 1;
     for (;;) {
-        int n = sceHttpReadData(req, chunk, sizeof(chunk));
+        int n = sceHttpReadData(req, chunk, CHUNK);
         if (n < 0) { snprintf(err, errlen, "The download was interrupted (error 0x%08X).", (unsigned)n); goto done; }
         if (n == 0) break;
         if (first) {
@@ -284,6 +287,7 @@ int plat_http_get(const char *url, char **out, size_t *outlen, char *err, size_t
     b.data = NULL;
     ret = 1;
 done:
+    free(chunk);
     buf_free(&b);
     if (req >= 0) sceHttpDeleteRequest(req);
     if (conn >= 0) sceHttpDeleteConnection(conn);

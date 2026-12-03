@@ -3,6 +3,7 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include "util.h"
 
 /* ---------------- tiny thread pool: run a job over row bands ---------------- */
 
@@ -94,7 +95,7 @@ void yuv_init(int threads) {
     }
     if (threads > MAX_WORKERS) threads = MAX_WORKERS;
     for (int i = 0; i < threads; i++) {
-        if (pthread_create(&g_thr[g_nthr], NULL, worker_main, (void *)(intptr_t)g_nthr) == 0) g_nthr++;
+        if (thread_start(&g_thr[g_nthr], worker_main, (void *)(intptr_t)g_nthr, 256 * 1024) == 0) g_nthr++;
     }
 }
 

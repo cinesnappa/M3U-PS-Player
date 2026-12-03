@@ -128,6 +128,8 @@ static struct {
     int have_frame;
     uint64_t play_start, last_frame_ms;
     int last_pstate;
+    int frame_phase;           /* 0 none yet, 1 first frame noted, 2 playing fine (phase cleared) */
+    uint64_t first_frame_ms;
 
     /* overlays */
     char toast[256];
@@ -227,6 +229,49 @@ static void load_last_source(void) {
         }
     }
     free(data);
+}
+
+/* Crash tracing: note what we are about to do; cleared when it worked. If the
+ * app dies, the next launch finds the note, explains it and skips auto-loading. */
+static void phase_set(const char *code, const char *detail) {
+    char p[600];
+    settings_path(p, sizeof(p), "phase.txt");
+    char buf[1400];
+    int n = snprintf(buf, sizeof(buf), "%s|%s", code, detail ? detail : "");
+    if (n > (int)sizeof(buf) - 1) n = (int)sizeof(buf) - 1;
+    write_whole_file(p, buf, (size_t)n);
+}
+
+static void phase_clear(void) { phase_set("", ""); }
+
+static int check_previous_crash(void) {
+    char p[600], *data = NULL;
+    size_t len;
+    settings_path(p, sizeof(p), "phase.txt");
+    if (!read_whole_file(p, &data, &len, 4096)) return 0;
+    int crashed = 0;
+    char *bar = strchr(data, '|');
+    if (bar && bar != data) {
+        *bar = 0;
+        const char *code = data, *detail = bar + 1, *what = NULL;
+        if (!strcmp(code, "download")) what = "downloading the playlist";
+        else if (!strcmp(code, "read")) what = "reading the playlist";
+        else if (!strcmp(code, "open")) what = "starting a channel";
+        else if (!strcmp(code, "frame")) what = "showing the first pictures of a channel";
+        if (what) {
+            crashed = 1;
+            char body[1024];
+            snprintf(body, sizeof(body),
+                     "Last time, the app closed while %s.\n\n"
+                     "Your last playlist wasn't opened automatically, so this won't happen again straight away. "
+                     "Please send a photo of this screen to Claude.\n\nDetails: %s %s",
+                     what, code, detail);
+            message("The app crashed last time", body);
+        }
+    }
+    free(data);
+    phase_clear();
+    return crashed;
 }
 
 /* favourites: one url per line */
@@ -388,7 +433,9 @@ static void *load_main(void *arg) {
             j->save_src = str_dup(j->src);
             return NULL;
         }
+        phase_set("download", j->src);
         int r = plat_http_get(j->src, &text, &len, j->err, sizeof(j->err));
+        phase_clear();
         if (r == 2) {
             if (m3u_single(&j->pl, j->src, NULL) == M3U_OK) { j->ok = 1; j->autoplay = 1; }
             j->save_kind = SRC_URL;
@@ -418,7 +465,11 @@ static void *load_main(void *arg) {
         j->save_src = str_dup(p);
     }
 
+    char pd[200];
+    snprintf(pd, sizeof(pd), "%zu bytes from %s", len, j->kind == SRC_URL ? "link" : j->kind == SRC_FILE ? "file" : "phone text");
+    phase_set("read", pd);
     int rc = m3u_parse(&j->pl, text, len, base);
+    phase_clear();
     if (rc == M3U_OK) {
         j->ok = 1;
         /* A list with exactly one entry plays straight away */
@@ -466,7 +517,7 @@ static void start_load(SrcKind kind, const char *src) {
     if (A.scr != SCR_LOADING) A.back_scr = A.scr == SCR_PLAYING ? SCR_CHANNELS : A.scr;
     A.scr = SCR_LOADING;
     A.dirty = 1;
-    if (pthread_create(&A.load_thr, NULL, load_thread, j) != 0) {
+    if (thread_start(&A.load_thr, load_thread, j, 2 * 1024 * 1024) != 0) {
         A.loading = 0;
         free(j->src);
         free(j);
@@ -612,6 +663,8 @@ static void start_playing(int view_pos) {
     A.scr = SCR_PLAYING;
     A.dirty = 1;
     const char *url = pl_str(&A.pl, A.pl.ch[A.play_ch].url);
+    A.frame_phase = 0;
+    phase_set("open", url);
     if (!player_open(url)) {
         /* state will report error; drawn by the playing screen */
     }
@@ -619,6 +672,7 @@ static void start_playing(int view_pos) {
 
 static void stop_playing(void) {
     player_close();
+    phase_clear();
     A.have_frame = 0;
     A.scr = SCR_CHANNELS;
     A.focus = 1;
@@ -1204,8 +1258,9 @@ int app_init(void) {
     }
     A.scr = SCR_HOME;
     A.dirty = 1;
-    /* Pick up where the user left off */
-    if (A.saved_kind != SRC_NONE) start_load(A.saved_kind, A.saved_src);
+    /* Pick up where the user left off, unless that crashed last time */
+    int crashed = check_previous_crash();
+    if (!crashed && A.saved_kind != SRC_NONE) start_load(A.saved_kind, A.saved_src);
     return 1;
 }
 
@@ -1284,11 +1339,20 @@ void app_frame(void) {
         VideoFrame f;
         if (player_get_frame(&f)) {
             f.uv_mode = A.uv_mode;
+            if (A.frame_phase == 0) {
+                char d[1400];
+                snprintf(d, sizeof(d), "%dx%d pitch %d crop %d/%d/%d/%d %s", f.width, f.height, f.pitch,
+                         f.crop_left, f.crop_right, f.crop_top, f.crop_bottom, pl_str(&A.pl, A.pl.ch[A.play_ch].url));
+                phase_set("frame", d);
+                A.frame_phase = 1;
+                A.first_frame_ms = A.now;
+            }
             A.frame = f;
             A.have_frame = 1;
             A.last_frame_ms = A.now;
             A.dirty = 1;
         }
+        if (A.frame_phase == 1 && A.now - A.first_frame_ms > 5000) { phase_clear(); A.frame_phase = 2; }
         int st = player_state();
         if (st != A.last_pstate) { A.last_pstate = st; A.dirty = 1; }
         if (!A.have_frame) animate = 1;
