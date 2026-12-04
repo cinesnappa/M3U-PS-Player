@@ -32,6 +32,15 @@ int  plat_get_ip(char *buf, size_t n);    /* 1 if connected */
  * rather than a text playlist (nothing returned), 0 on error (message in err). */
 #define HTTP_GET_MAX (96u * 1024u * 1024u)
 int  plat_http_get(const char *url, char **out, size_t *outlen, char *err, size_t errlen);
+/* Streaming GET used by the stream relay. Follows redirects itself so the
+ * final address is known. Returns the final HTTP status (0 = couldn't connect).
+ * on_head is called once before any data; returning 0 from either callback stops. */
+typedef struct {
+    int (*on_head)(void *ctx, int status, long long content_length, const char *final_url);
+    int (*on_data)(void *ctx, const void *data, int n);
+    void *ctx;
+} HttpSink;
+int  plat_http_stream(const char *url, HttpSink *sink, char *err, size_t errlen);
 /* Shared check used by the HTTP code: does this first chunk look like video bytes? */
 int  looks_binary(const unsigned char *p, size_t n);
 

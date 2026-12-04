@@ -7,6 +7,7 @@
 #include "../src/util.h"
 #include "../src/yuv.h"
 #include "../src/xtream.h"
+#include "../src/proxy.h"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -27,6 +28,7 @@ extern int host_player_state, host_player_has_frame;
 
 void build_try_list(const char *url);
 const char *try_url_at(int i);
+int try_relay_at(int i);
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #c); fails++; } } while (0)
 
@@ -72,6 +74,29 @@ static void phone_post(int port, const char *path, const char *body) {
     resp[n] = 0;
     CHECK(strstr(resp, "Sent!") != NULL);
     close(s);
+}
+
+/* plain GET against 127.0.0.1:port, returns malloc'd full response */
+static char *http_get_local(const char *url, size_t *len) {
+    int port = 0;
+    char path[512];
+    if (sscanf(url, "http://127.0.0.1:%d%511s", &port, path) != 2) return NULL;
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a = {0};
+    a.sin_family = AF_INET;
+    a.sin_port = htons((uint16_t)port);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(s, (struct sockaddr *)&a, sizeof(a)) != 0) { close(s); return NULL; }
+    char rq[700];
+    int rl = snprintf(rq, sizeof(rq), "GET %s HTTP/1.1\r\nHost: x\r\nUser-Agent: Lavf\r\n\r\n", path);
+    send(s, rq, (size_t)rl, 0);
+    Buf b = {0};
+    char tmp[8192];
+    int r;
+    while ((r = (int)recv(s, tmp, sizeof(tmp), 0)) > 0) buf_append(&b, tmp, (size_t)r);
+    close(s);
+    *len = b.len;
+    return b.data;
 }
 
 static int file_exists(const char *p) { FILE *f = fopen(p, "rb"); if (f) fclose(f); return f != NULL; }
@@ -186,16 +211,32 @@ static void unit_tests(void) {
     CHECK(httpd_take(&got) && got && !strcmp(got, "http://a.com/x.m3u8?a=1"));
     free(got);
 
-    /* channel link fallbacks */
+    /* channel link fallbacks: relay first (.m3u8 then .ts for Xtream live), then direct */
+    proxy_start();
     build_try_list("https://srv.live:443/live/u/p/123.ts");
-    CHECK(try_url_at(0) && !strcmp(try_url_at(0), "https://srv.live:443/live/u/p/123.m3u8"));
-    CHECK(try_url_at(1) && !strcmp(try_url_at(1), "http://srv.live:443/live/u/p/123.m3u8"));
-    CHECK(try_url_at(2) && !strcmp(try_url_at(2), "https://srv.live:443/live/u/p/123.ts"));
-    CHECK(try_url_at(3) && !strcmp(try_url_at(3), "http://srv.live:443/live/u/p/123.ts"));
+    CHECK(try_url_at(0) && !strcmp(try_url_at(0), "https://srv.live:443/live/u/p/123.m3u8") && try_relay_at(0) == 1);
+    CHECK(try_url_at(1) && !strcmp(try_url_at(1), "https://srv.live:443/live/u/p/123.ts") && try_relay_at(1) == 1);
+    CHECK(try_url_at(2) && !strcmp(try_url_at(2), "https://srv.live:443/live/u/p/123.m3u8") && try_relay_at(2) == 0);
+    CHECK(try_url_at(3) && !strcmp(try_url_at(3), "http://srv.live:443/live/u/p/123.m3u8") && try_relay_at(3) == 0);
     build_try_list("http://a/b/index.m3u8?token=1");
-    CHECK(try_url_at(0) && !strcmp(try_url_at(0), "http://a/b/index.m3u8?token=1") && !try_url_at(1));
-    build_try_list("http://a/movie/x.ts?k=2");
-    CHECK(try_url_at(1) && !strcmp(try_url_at(1), "http://a/movie/x.m3u8?k=2"));
+    CHECK(try_url_at(0) && try_relay_at(0) == 1 && try_url_at(1) && try_relay_at(1) == 0 && !try_url_at(2));
+
+    /* relay: url resolving and playlist rewriting */
+    char rs[512];
+    proxy_resolve("http://edge.cdn:8080/hls/abc/index.m3u8?token=9", "seg_1.ts", rs, sizeof(rs));
+    CHECK(!strcmp(rs, "http://edge.cdn:8080/hls/abc/seg_1.ts"));
+    proxy_resolve("http://edge.cdn:8080/hls/abc/index.m3u8", "/live/x/1.ts", rs, sizeof(rs));
+    CHECK(!strcmp(rs, "http://edge.cdn:8080/live/x/1.ts"));
+    proxy_resolve("https://edge.cdn/index.m3u8", "//other.cdn/a.ts", rs, sizeof(rs));
+    CHECK(!strcmp(rs, "https://other.cdn/a.ts"));
+    proxy_resolve("http://edge.cdn", "a.ts", rs, sizeof(rs));
+    CHECK(!strcmp(rs, "http://edge.cdn/a.ts"));
+    const char *hlsx = "#EXTM3U\r\n#EXT-X-TARGETDURATION:6\r\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\r\n#EXTINF:6.0,\r\nseg1.ts?t=1\r\n\r\n";
+    size_t rwl = 0;
+    char *rw = proxy_rewrite_playlist(hlsx, strlen(hlsx), "http://edge/h/i.m3u8", &rwl);
+    CHECK(rw && strstr(rw, "#EXT-X-TARGETDURATION:6\n") && strstr(rw, "URI=\"http://127.0.0.1:") &&
+          strstr(rw, "\nhttp://127.0.0.1:") && !strstr(rw, "seg1.ts"));
+    free(rw);
 
     /* xtream */
     XtreamLogin xl;
@@ -294,7 +335,49 @@ int main(void) {
     write_file("/tmp/ps4iptv-test/web/stream.m3u8", "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nlow.m3u8\n");
     buf_free(&pl);
 
+    /* relay end to end */
+    mkdir("/tmp/ps4iptv-test/web/hls", 0777);
+    write_file("/tmp/ps4iptv-test/web/hls/index.m3u8",
+               "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg1.ts\n#EXTINF:4.0,\n/hls/seg2.ts\n");
+    {
+        unsigned char ts[188 * 40];
+        for (int i = 0; i < (int)sizeof(ts); i++) ts[i] = (unsigned char)(i % 188 == 0 ? 0x47 : (i * 7) & 0xFF);
+        FILE *f = fopen("/tmp/ps4iptv-test/web/hls/seg1.ts", "wb"); fwrite(ts, 1, sizeof(ts), f); fclose(f);
+    }
     unit_tests();
+    printf("relay test\n");
+    {
+        char pu[160];
+        CHECK(proxy_url("http://test/redir/hls/index.m3u8", pu, sizeof(pu)));
+        CHECK(strstr(pu, ".m3u8") != NULL);
+        size_t l = 0;
+        char *resp = http_get_local(pu, &l);
+        CHECK(resp && strstr(resp, "200 OK") && strstr(resp, "mpegurl"));
+        char *body = resp ? strstr(resp, "\r\n\r\n") : NULL;
+        CHECK(body && strstr(body, "#EXT-X-TARGETDURATION:4"));
+        char *seg = body ? strstr(body, "http://127.0.0.1:") : NULL;
+        CHECK(seg != NULL);
+        if (seg) {
+            char su[160];
+            sscanf(seg, "%159s", su);
+            size_t sl = 0;
+            char *sr = http_get_local(su, &sl);
+            char *sb = sr ? strstr(sr, "\r\n\r\n") : NULL;
+            CHECK(sb && strstr(sr, "video/mp2t") && sl - (size_t)(sb + 4 - sr) == 188 * 40 && (unsigned char)sb[4] == 0x47);
+            free(sr);
+            /* second segment doesn't exist upstream: relay answers an error, not a hang */
+            char *seg2 = strstr(seg + 10, "http://127.0.0.1:");
+            if (seg2) {
+                char su2[160];
+                sscanf(seg2, "%159s", su2);
+                char *er = http_get_local(su2, &sl);
+                CHECK(er && strstr(er, "404"));
+                free(er);
+            }
+        }
+        free(resp);
+        printf("%s\n", proxy_debug());
+    }
 
     printf("ui walk\n");
     plat_init();

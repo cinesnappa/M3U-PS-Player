@@ -1,6 +1,7 @@
 #include "app.h"
 #include "gfx.h"
 #include "httpd.h"
+#include "proxy.h"
 #include "m3u.h"
 #include "platform.h"
 #include "qrcodegen.h"
@@ -156,7 +157,8 @@ static struct {
     int have_frame;
     uint64_t play_start, last_frame_ms;
     int last_pstate;
-    char try_url[4][2048];     /* versions of the channel link to try in turn */
+    char try_url[6][2048];     /* versions of the channel link to try in turn */
+    int try_relay[6];          /* 1 = through the in-app relay, 0 = direct */
     int try_count, try_idx;
     int frame_phase;           /* 0 none yet, 1 first frame noted, 2 playing fine (phase cleared) */
     uint64_t first_frame_ms;
@@ -971,36 +973,41 @@ static void usb_scan(void) {
 /* Versions of a channel link worth trying. Xtream-style /live/.../123.ts links
  * also exist as .m3u8 (HLS), which the PS4 player handles best; https links
  * that won't connect may work over plain http. */
-static void add_try(const char *u) {
-    if (A.try_count >= 4) return;
-    for (int i = 0; i < A.try_count; i++) if (!strcmp(A.try_url[i], u)) return;
+static void add_try(const char *u, int relay) {
+    if (A.try_count >= 6) return;
+    for (int i = 0; i < A.try_count; i++) if (A.try_relay[i] == relay && !strcmp(A.try_url[i], u)) return;
+    A.try_relay[A.try_count] = relay;
     snprintf(A.try_url[A.try_count++], sizeof(A.try_url[0]), "%s", u);
 }
 
-static void add_try_with_http(const char *u) {
-    add_try(u);
-    if (str_starts_with_ci(u, "https://")) {
-        char alt[2048];
-        snprintf(alt, sizeof(alt), "http://%s", u + 8);
-        add_try(alt);
-    }
-}
-
+/* Order of attempts for a channel:
+ *  1. through the in-app relay (it follows redirects, uses the user agent the
+ *     server accepted, falls back from https to http), .m3u8 version first for
+ *     Xtream-style /live/.../ID.ts links, then the link as given;
+ *  2. the link handed straight to the PS4 player, as a last resort. */
 void build_try_list(const char *url) {
     A.try_count = 0;
     A.try_idx = 0;
     size_t len = strcspn(url, "?#");
     int is_ts = len > 3 && strncasecmp(url + len - 3, ".ts", 3) == 0;
     char m3u8[2048] = "";
-    if (is_ts && len + 3 < sizeof(m3u8)) {
-        snprintf(m3u8, sizeof(m3u8), "%.*s.m3u8%s", (int)(len - 3), url, url + len);
+    if (is_ts && len + 3 < sizeof(m3u8)) snprintf(m3u8, sizeof(m3u8), "%.*s.m3u8%s", (int)(len - 3), url, url + len);
+    const char *v[2];
+    int nv = 0;
+    if (is_ts && strstr(url, "/live/")) { v[nv++] = m3u8; v[nv++] = url; }
+    else { v[nv++] = url; if (m3u8[0]) v[nv++] = m3u8; }
+    int relay_ok = proxy_start() > 0;
+    if (relay_ok) for (int i = 0; i < nv; i++) add_try(v[i], 1);
+    add_try(v[0], 0);
+    if (str_starts_with_ci(v[0], "https://")) {
+        char alt[2048];
+        snprintf(alt, sizeof(alt), "http://%s", v[0] + 8);
+        add_try(alt, 0);
     }
-    int xtream = is_ts && strstr(url, "/live/") != NULL;
-    if (xtream) { add_try_with_http(m3u8); add_try_with_http(url); }
-    else { add_try_with_http(url); if (m3u8[0]) add_try_with_http(m3u8); }
 }
 
 const char *try_url_at(int i) { return i < A.try_count ? A.try_url[i] : NULL; }
+int try_relay_at(int i) { return i < A.try_count ? A.try_relay[i] : -1; }
 
 static void open_try(void) {
     const char *u = A.try_url[A.try_idx];
@@ -1009,7 +1016,10 @@ static void open_try(void) {
     A.last_frame_ms = 0;
     A.frame_phase = 0;
     phase_set("open", u);
-    player_open(u);
+    proxy_new_session();
+    char local[160];
+    if (A.try_relay[A.try_idx] && proxy_url(u, local, sizeof(local))) player_open(local);
+    else player_open(u);
 }
 
 static void start_playing(int view_pos) {
@@ -1565,13 +1575,18 @@ static void draw_playing(void) {
                            pstate == PLAYER_ENDED && A.have_frame ? "The stream stopped" : "Can't play this channel", 0);
         draw_text_wrapped(C, font_get(0, 32), x + 70, y + 130, w - 140, C_TEXT2,
                           "The channel may be offline, or it uses a format the PS4's video player doesn't support. "
-                          "Press " SYM_X " to try again.", 8);
+                          "Press " SYM_X " to try again, or R3 for details.", 8);
         A.banner_until = A.now + 1000;
     } else if (waiting) {
         if (!A.have_frame) {
             draw_spinner(SCREEN_W / 2, SCREEN_H / 2 - 60, 50);
             draw_text_centered(C, font_get(1, 40), SCREEN_W / 2, SCREEN_H / 2 + 20, C_TEXT, "Tuning in...", 0);
             draw_text_centered(C, font_get(0, 34), SCREEN_W / 2, SCREEN_H / 2 + 80, C_TEXT2, pl_str(&A.pl, ch->name), 1400);
+            if (A.try_idx > 0) {
+                char at[96];
+                snprintf(at, sizeof(at), "Trying another way to connect (%d of %d)", A.try_idx + 1, A.try_count);
+                draw_text_centered(C, font_get(0, 28), SCREEN_W / 2, SCREEN_H / 2 + 136, C_TEXT3, at, 0);
+            }
         } else {
             gfx_fill_round_rect(C, SCREEN_W - 150, 60, 90, 90, 45, RGBA(0, 0, 0, 150));
             draw_spinner(SCREEN_W - 105, 105, 26);
@@ -1599,12 +1614,13 @@ static void draw_playing(void) {
     }
 
     if (A.info) {
-        char t[800];
+        char t[2400];
         snprintf(t, sizeof(t),
-                 "Stream (try %d of %d): %s\n\nVideo: %dx%d  pitch %d  crop %d/%d/%d/%d  %s  colour fix %s\nPlayer: %s",
-                 A.try_idx + 1, A.try_count, A.try_count ? A.try_url[A.try_idx] : pl_str(&A.pl, ch->url), A.frame.width, A.frame.height, A.frame.pitch, A.frame.crop_left,
+                 "Stream (try %d of %d, %s): %s\n\nVideo: %dx%d  pitch %d  crop %d/%d/%d/%d  %s  colour fix %s\nPlayer: %s\n%s",
+                 A.try_idx + 1, A.try_count, A.try_count && A.try_relay[A.try_idx] ? "relay" : "direct",
+                 A.try_count ? A.try_url[A.try_idx] : pl_str(&A.pl, ch->url), A.frame.width, A.frame.height, A.frame.pitch, A.frame.crop_left,
                  A.frame.crop_right, A.frame.crop_top, A.frame.crop_bottom, A.frame.full_range ? "full" : "limited",
-                 A.uv_mode ? "B" : "A", player_debug());
+                 A.uv_mode ? "B" : "A", player_debug(), proxy_debug());
         int w = 1500, x = (SCREEN_W - w) / 2, y = 80;
         int h = draw_text_wrapped(NULL, font_get(0, 28), 0, 0, w - 80, 0, t, 4) + 80;
         gfx_fill_round_rect(C, x, y, w, h, 20, RGBA(0, 0, 0, 200));
@@ -1783,6 +1799,7 @@ int app_init(void) {
     fav_load();
     A.now = plat_now_ms();
     A.port = httpd_start();
+    proxy_start();
     plat_get_ip(A.ip, sizeof(A.ip));
     if (A.port && A.ip[0]) {
         snprintf(A.phone_url, sizeof(A.phone_url), "http://%s:%d", A.ip, A.port);
@@ -1899,7 +1916,7 @@ void app_frame(void) {
         if (A.frame_phase == 1 && A.now - A.first_frame_ms > 5000) { phase_clear(); A.frame_phase = 2; }
         if (!A.have_frame && A.try_idx + 1 < A.try_count) {
             int pst = player_state();
-            if (pst == PLAYER_ERROR || pst == PLAYER_ENDED || A.now - A.play_start > 15000) {
+            if (pst == PLAYER_ERROR || pst == PLAYER_ENDED || A.now - A.play_start > 12000) {
                 A.try_idx++;
                 open_try();
                 A.dirty = 1;

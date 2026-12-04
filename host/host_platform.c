@@ -91,6 +91,32 @@ int plat_http_get(const char *url, char **out, size_t *outlen, char *err, size_t
     return 0;
 }
 
+int host_stream_redirect; /* when set, test/redir/X answers 302 -> test/X */
+int plat_http_stream(const char *url, HttpSink *sink, char *err, size_t errlen) {
+    char *data = NULL;
+    size_t len = 0;
+    char final_url[1024];
+    snprintf(final_url, sizeof(final_url), "%s", url);
+    const char *rd = "http://test/redir/";
+    if (!strncmp(url, rd, strlen(rd))) snprintf(final_url, sizeof(final_url), "http://test/%s", url + strlen(rd));
+    char e2[256];
+    int r = plat_http_get(final_url, &data, &len, e2, sizeof(e2));
+    if (r == 2) { /* binary: read the file directly */
+        char p[1024];
+        snprintf(p, sizeof(p), "%s/%s", host_http_root, final_url + strlen("http://test/"));
+        p[strcspn(p + strlen(host_http_root), "?") + strlen(host_http_root)] = 0;
+        r = read_whole_file(p, &data, &len, HTTP_GET_MAX);
+    }
+    if (r != 1) { snprintf(err, errlen, "%s", e2); if (sink->on_head) sink->on_head(sink->ctx, 404, -1, final_url); return 404; }
+    if (sink->on_head && !sink->on_head(sink->ctx, 200, (long long)len, final_url)) { free(data); return 200; }
+    for (size_t off = 0; off < len; off += 4096) {
+        int n = (int)(len - off > 4096 ? 4096 : len - off);
+        if (!sink->on_data(sink->ctx, data + off, n)) break;
+    }
+    free(data);
+    return 200;
+}
+
 int plat_tcp_listen(int port) {
     int s = socket(AF_INET, SOCK_STREAM, 0);
     if (s < 0) return -1;

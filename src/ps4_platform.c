@@ -369,6 +369,118 @@ int plat_http_get(const char *url, char **out, size_t *outlen, char *err, size_t
     return r;
 }
 
+/* ---- streaming GET with manual redirects (for the stream relay) ---- */
+static void resolve_location(const char *base, const char *loc, char *out, size_t n) {
+    if (strstr(loc, "://")) { snprintf(out, n, "%s", loc); return; }
+    const char *sch = strstr(base, "://");
+    if (!sch) { snprintf(out, n, "%s", loc); return; }
+    if (loc[0] == '/' && loc[1] == '/') { snprintf(out, n, "%.*s:%s", (int)(sch - base), base, loc); return; }
+    const char *hs = sch + 3;
+    size_t hl = strcspn(hs, "/?#");
+    if (loc[0] == '/') { snprintf(out, n, "%.*s%s", (int)(hs + hl - base), base, loc); return; }
+    size_t bl = strcspn(base, "?#"), cut = (size_t)(hs + hl - base);
+    for (size_t i = cut; i < bl; i++) if (base[i] == '/') cut = i + 1;
+    snprintf(out, n, "%.*s%s%s", (int)cut, base, cut == (size_t)(hs + hl - base) ? "/" : "", loc);
+}
+
+static int header_value(const char *hdr, size_t len, const char *name, char *out, size_t n) {
+    size_t nl = strlen(name);
+    const char *p = hdr, *end = hdr + len;
+    while (p < end) {
+        const char *e = memchr(p, '\n', (size_t)(end - p));
+        if (!e) e = end;
+        if ((size_t)(e - p) > nl + 1 && strncasecmp(p, name, nl) == 0 && p[nl] == ':') {
+            const char *v = p + nl + 1;
+            while (v < e && (*v == ' ' || *v == '\t')) v++;
+            size_t vl = (size_t)(e - v);
+            while (vl && (v[vl - 1] == '\r' || v[vl - 1] == ' ')) vl--;
+            if (vl >= n) vl = n - 1;
+            memcpy(out, v, vl);
+            out[vl] = 0;
+            return 1;
+        }
+        p = e + 1;
+    }
+    return 0;
+}
+
+int plat_http_stream(const char *url_in, HttpSink *sink, char *err, size_t errlen) {
+    char url[2048];
+    snprintf(url, sizeof(url), "%s", url_in);
+    unsigned char *chunk = NULL;
+    int status = 0, tried_http = 0, ua_k = 0;
+    err[0] = 0;
+    if (g_http_ctx < 0) { snprintf(err, errlen, "network not started"); return 0; }
+    for (int hop = 0; hop < 8; hop++) {
+        int tpl = -1, conn = -1, req = -1;
+        const char *ua = g_uas[(g_ua_ok + ua_k) % N_UAS];
+        tpl = sceHttpCreateTemplate(g_http_ctx, ua, ORBIS_HTTP_VERSION_1_1, 1);
+        if (tpl < 0) { snprintf(err, errlen, "template 0x%08X", (unsigned)tpl); break; }
+        sceHttpsSetSslCallback(tpl, skip_ssl_check, NULL);
+        sceHttpSetConnectTimeOut(tpl, 15 * 1000000);
+        sceHttpSetResolveTimeOut(tpl, 10 * 1000000);
+        sceHttpSetRecvTimeOut(tpl, 20 * 1000000);
+        sceHttpSetAutoRedirect(tpl, 0);
+        conn = sceHttpCreateConnectionWithURL(tpl, url, true);
+        int r = conn < 0 ? conn : (req = sceHttpCreateRequestWithURL(conn, ORBIS_METHOD_GET, url, 0));
+        if (r >= 0) r = sceHttpSendRequest(req, NULL, 0);
+        if (r < 0) {
+            snprintf(err, errlen, "%s (0x%08X)", net_error_text((unsigned)r), (unsigned)r);
+            if (req >= 0) sceHttpDeleteRequest(req);
+            if (conn >= 0) sceHttpDeleteConnection(conn);
+            sceHttpDeleteTemplate(tpl);
+            if (!tried_http && strncasecmp(url, "https://", 8) == 0) {
+                char alt[2048];
+                snprintf(alt, sizeof(alt), "http://%s", url + 8);
+                snprintf(url, sizeof(url), "%s", alt);
+                tried_http = 1;
+                continue;
+            }
+            status = 0;
+            break;
+        }
+        int32_t st = 0;
+        sceHttpGetStatusCode(req, &st);
+        status = st;
+        if (st == 301 || st == 302 || st == 303 || st == 307 || st == 308) {
+            char *hdr = NULL;
+            size_t hl = 0;
+            char loc[2048] = "";
+            if (sceHttpGetAllResponseHeaders(req, &hdr, &hl) >= 0 && hdr) header_value(hdr, hl, "Location", loc, sizeof(loc));
+            sceHttpDeleteRequest(req); sceHttpDeleteConnection(conn); sceHttpDeleteTemplate(tpl);
+            if (!loc[0]) { snprintf(err, errlen, "redirect without Location"); break; }
+            char next[2048];
+            resolve_location(url, loc, next, sizeof(next));
+            snprintf(url, sizeof(url), "%s", next);
+            continue;
+        }
+        if (refused_status(st) && ua_k + 1 < N_UAS) {
+            sceHttpDeleteRequest(req); sceHttpDeleteConnection(conn); sceHttpDeleteTemplate(tpl);
+            ua_k++;
+            hop--;
+            continue;
+        }
+        if (st >= 200 && st < 300) g_ua_ok = (g_ua_ok + ua_k) % N_UAS;
+        int32_t res = 0;
+        size_t clen = 0;
+        long long cl = -1;
+        if (sceHttpGetResponseContentLength(req, &res, &clen) >= 0 && res == 0) cl = (long long)clen;
+        int go = sink->on_head ? sink->on_head(sink->ctx, st, cl, url) : 1;
+        if (go && st >= 200 && st < 300) {
+            if (!chunk) chunk = (unsigned char *)malloc(65536);
+            while (chunk) {
+                int n = sceHttpReadData(req, chunk, 65536);
+                if (n <= 0) { if (n < 0) snprintf(err, errlen, "read 0x%08X", (unsigned)n); break; }
+                if (!sink->on_data(sink->ctx, chunk, n)) { sceHttpAbortRequest(req); break; }
+            }
+        }
+        sceHttpDeleteRequest(req); sceHttpDeleteConnection(conn); sceHttpDeleteTemplate(tpl);
+        break;
+    }
+    free(chunk);
+    return status;
+}
+
 /* PS4 sockets (BSD layout) */
 typedef struct {
     uint8_t  sin_len;
